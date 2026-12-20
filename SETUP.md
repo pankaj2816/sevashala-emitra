@@ -24,27 +24,23 @@ You need these 4 files (in the `apps-script` folder): `Code.gs`, `Core.gs`, `Con
 6. Make **two links** (two deployments of the same project):
    - **Customer link:** **Deploy** → **New deployment** → gear icon → **Web app**. Description "Customers". Execute as: **Me**. Who has access: **Anyone**. Deploy and copy the URL.
    - **Owner link:** **Deploy** → **New deployment** → **Web app** again. Description "Owner". Execute as: **Me**. Who has access: **Only myself**. Deploy and copy the URL. Keep this one private and bookmark it on the owner's phone and PC, signed in to the shop's Google account.
-7. Open the **owner link** → **Owner**. The first time, it asks you to **create your PIN** (6 to 32 characters: letters, numbers or symbols). Then go to **Settings** and add your **UPI ID** and **phone / WhatsApp number**. Check services and fees in **Services**, and post notices in **Updates**.
+7. Open **your website address with `/#owner` at the end** (for example `https://sevashala.pixeltocloud.com/#owner`) and bookmark it. The first time, enter the **setup code** (10 letters/numbers, shown in the Execution log when **setup** ran; your website developer gives it to you) and **create your PIN** (8 to 32 characters: letters, numbers or symbols). Then go to **Settings** and add your **UPI ID** and **phone / WhatsApp number**. Check services and fees in **Services**, and post notices in **Updates**. This works whichever Google accounts are signed in on the phone or PC.
 8. Share the **customer link** with customers: WhatsApp status, Google Business profile, or print it as a QR code at the counter.
 
 ## Keep the admin page for the owner only
 
 The site already does this on its own:
-- Owner tools open **only for the shop's Google account**, checked by Google's server on every action.
+- Owner login is on your own website (`/#owner`) and needs the **PIN**. The PIN is checked on Google's server, stored only as a coded (hashed) copy, and never written in the page or the code. The very first PIN also needs the one-time **setup code**.
+- **Wrong PINs:** 5 wrong tries lock website owner login for 15 minutes; 10 in 6 hours lock it for 6 hours and send an email to the shop Gmail. The private Google **owner link** (step 6) is a backup with its own separate limit, so it still works during a lock.
 - The PIN is asked once, then the login **ends by itself after 15 minutes without use**.
 - **5 wrong PINs** block owner login for 15 minutes.
 - Every login, wrong PIN and change is written to **Owner activity** (Owner → Settings) and to the "Owner log" tab of the Sheet.
 - Changing the PIN (Settings) needs the **current PIN**, and logs out every other device that was logged in.
 - While the owner is typing a long form, the login stays alive. Unsaved form details are also kept in that browser until they are saved.
 
-## "Sorry, unable to open the file at present" on the owner link
+## Google owner link (backup) and "Sorry, unable to open the file at present"
 
-This is a Google limit, not a fault in the website: the owner link (and the Apps Script editor) only opens for the Google account that is signed in **first** in that browser. If you are signed in to more than one Gmail (for example your own and the shop's), Google opens the link with the wrong one and shows this error. Changing `/u/1/` or `/u/3/` in the address does not help.
-
-Fix, pick one:
-- **Best:** use the owner link on a phone or browser where **only the shop Gmail** is signed in.
-- **On a shared computer:** make a separate Chrome profile for the shop (Chrome → profile icon → **Add** → sign in with the shop Gmail only) and bookmark the owner link there.
-- **Quick test:** open an **Incognito window** (Ctrl+Shift+N), go to the owner link, and sign in with the shop Gmail only.
+The private Google **owner link** from step 6 still works, but Google only opens it for the account signed in **first** in that browser. With more than one Gmail signed in you may see "Sorry, unable to open the file at present". That is why daily owner login is on your own website (`/#owner`) instead: it does not depend on Google accounts at all. Keep the Google owner link only as a backup.
 
 ## Customer privacy
 
@@ -86,8 +82,8 @@ Please do these once:
 
 - **When you get an updated file from your website developer:** paste it over the old one, then **Deploy → Manage deployments → pencil icon → Version: New version → Deploy**. The link stays the same.
 - **Do not share** the "eMitra portal data (private)" folder or the Sheet with anyone, and never set them to "Anyone with the link".
-- **Forgot your PIN?** In the Apps Script editor open **Project Settings** (gear) → **Script Properties** → delete `PIN_HASH`. The next time you open the owner link, it asks for a new PIN.
-- **Why it is safe:** the owner tools work only for the shop's own Google account. Even someone who knows the PIN cannot log in from another account. The PIN itself is never written in the code, the Sheet or the web page. Only a coded (hashed) copy is kept in Script Properties.
+- **Forgot your PIN?** In the Apps Script editor choose **resetOwnerPin** and press **Run**. The Execution log shows a new setup code. Open `/#owner`, enter the code and choose a new PIN. Everyone is logged out.
+- **Why it is safe:** nobody can open owner tools without the PIN, wrong guesses are locked out quickly, and every login and change is written to **Owner activity**. Use a PIN of at least 8 characters that is not a date or phone number, and do not share it.
 - 5 wrong PIN tries lock owner login for 15 minutes.
 - PDFs up to 1.5 MB are accepted. Photos are made smaller automatically.
 - The page cannot be shown inside another website (safety against click-jacking). If you later want to put it inside your own website on purpose, ask your website developer to change one line in Code.gs.
@@ -114,7 +110,7 @@ Please do these once:
 6. **दो लिंक** बनाएँ:
    - **ग्राहक लिंक:** **Deploy** → **New deployment** → **Web app** → Execute as: **Me**, Who has access: **Anyone** → Deploy।
    - **संचालक लिंक:** फिर से **New deployment** → **Web app** → Execute as: **Me**, Who has access: **Only myself** → Deploy। यह लिंक किसी को न दें, दुकान के Google खाते वाले फ़ोन/PC में बुकमार्क करें।
-7. **संचालक लिंक** खोलें → **संचालक**। पहली बार अपना **PIN बनाएँ** (6 से 32 अक्षर: अक्षर, अंक या चिह्न)। फिर **सेटिंग्स** में **UPI ID** और **फ़ोन नंबर** डालें, **सेवाएँ** में शुल्क जाँचें, **सूचनाएँ** में नोटिस डालें।
+7. अपनी वेबसाइट का पता **आखिर में `/#owner` लगाकर** खोलें (जैसे `https://sevashala.pixeltocloud.com/#owner`) और बुकमार्क करें। पहली बार **सेटअप कोड** डालें (वेबसाइट बनाने वाले से मिलेगा) और अपना **PIN बनाएँ** (8 से 32 अक्षर: अक्षर, अंक या चिह्न)। फिर **सेटिंग्स** में **UPI ID** और **फ़ोन नंबर** डालें, **सेवाएँ** में शुल्क जाँचें, **सूचनाएँ** में नोटिस डालें।
 8. **ग्राहक लिंक** ग्राहकों को भेजें: WhatsApp, Google Business, या काउंटर पर QR छापकर।
 
 **सुरक्षा (केवल संचालक के लिए):** संचालक पेज केवल दुकान के Google खाते से खुलता है, 15 मिनट इस्तेमाल न हो तो अपने आप लॉग आउट हो जाता है, 5 गलत PIN पर 15 मिनट बंद हो जाता है, और हर लॉगिन/बदलाव **सेटिंग्स → संचालक गतिविधि** में दिखता है। कृपया दुकान के Google खाते पर **2-Step Verification** चालू करें (myaccount.google.com → Security)। संचालक लिंक और PIN केवल संचालक को दें। साझा कंप्यूटर पर काम के बाद **लॉग आउट** करें और Google से साइन आउट करें। PIN बदलने के लिए मौजूदा PIN चाहिए, और बदलते ही बाकी सभी डिवाइस से लॉग आउट हो जाता है।
@@ -129,4 +125,5 @@ Please do these once:
 
 **ध्यान दें:** "eMitra portal data (private)" फ़ोल्डर और Sheet किसी के साथ शेयर न करें। PIN भूल जाएँ तो Apps Script में **Project Settings** → **Script Properties** → `PIN_HASH` हटाएँ, अगली बार नया PIN बनाने को कहेगा। संचालक टूल केवल दुकान के Google खाते से खुलते हैं, इसलिए PIN पता होने पर भी कोई और लॉगिन नहीं कर सकता।
 
-**"Sorry, unable to open the file at present" दिखे तो:** यह Google की सीमा है। संचालक लिंक केवल उसी Google खाते से खुलता है जो उस ब्राउज़र में **सबसे पहले** साइन इन हो। अगर एक से ज़्यादा Gmail साइन इन हैं तो यह गलती आती है। हल: संचालक लिंक उस फ़ोन/ब्राउज़र में खोलें जहाँ **केवल दुकान का Gmail** साइन इन हो, या Chrome में दुकान के लिए अलग प्रोफ़ाइल बनाएँ, या Incognito विंडो (Ctrl+Shift+N) में केवल दुकान के Gmail से साइन इन करके खोलें।
+**संचालक लॉगिन:** रोज़ का लॉगिन अपनी वेबसाइट पर `/#owner` से करें, यह किसी भी Google खाते पर निर्भर नहीं है। 5 बार गलत PIN पर 15 मिनट, और 6 घंटे में 10 बार गलत पर 6 घंटे के लिए लॉगिन बंद होता है और दुकान के Gmail पर ईमेल आता है। Google वाला संचालक लिंक केवल बैकअप है ("Sorry, unable to open the file" दिखे तो उसका कारण ब्राउज़र में कई Gmail होना है)। **PIN भूल गए?** Apps Script में **resetOwnerPin** चुनकर **Run** दबाएँ, नया सेटअप कोड मिलेगा।
+

@@ -57,7 +57,9 @@ Do this logged in to **the shop's Gmail**, not yours, so the documents and data 
 
 Keep the **owner link** out of the repo and out of WhatsApp groups. Bookmark it on the owner's phone and PC only.
 
-**Signed in to several Gmails?** Google only opens the owner link and the Apps Script editor for the account signed in *first* in that browser; otherwise you get "Sorry, unable to open the file at present". Do the Google setup in an Incognito window or a separate Chrome profile signed in to the shop Gmail only, and tell the owner to use the owner link where only the shop Gmail is signed in (see SETUP.md).
+**Owner setup code:** when **setup** runs, the Execution log shows a 10-character **owner setup code**. Note it and give it only to the owner: they need it once, with a new PIN, at `https://<domain>/#owner`. Lost it, or the owner forgot the PIN? Run **resetOwnerPin** in the editor for a new code.
+
+**Signed in to several Gmails?** Google only opens the Apps Script editor and the Google owner link for the account signed in *first* in that browser ("Sorry, unable to open the file at present"). For your setup work use an Incognito window signed in to the shop Gmail only. Owners don't have this problem: they log in on the website at `/#owner`.
 
 ## 4. Domain
 
@@ -97,7 +99,7 @@ Each shop gets its own subdomain and its own repo. Later, if the shop buys its o
 
 ## 5. Hand over to the owner
 
-1. Open the **owner link** on the owner's phone (signed in to the shop Gmail) → **Owner** → create their **PIN**. You never need to know it.
+1. On the owner's phone open `https://<domain>/#owner`, enter the **setup code**, and let the owner create their **PIN** (8 to 32 characters). You never need to know it. Bookmark `/#owner` on their phone and PC.
 2. In **Settings**, check UPI ID, phone, shop hours, visit booking and paste the **Google review link** if they have a Google Business profile.
 3. Show them: Requests, Chats, Visits, Services (change fees), Updates (notices and form last dates).
 4. Give them SETUP.md (it has a Hindi section) or walk through it.
@@ -114,7 +116,7 @@ Each shop gets its own subdomain and its own repo. Later, if the shop buys its o
 - [ ] Start a chat as a customer: the owner gets the email alert and can reply
 - [ ] Book a visit (if turned on) and see it in **Owner → Visits**
 - [ ] "Add to phone" works on Android, with the shop-coloured icon
-- [ ] Owner link opens only on the shop Gmail; it asks for the PIN; a wrong Gmail is refused
+- [ ] `https://<domain>/#owner` asks for the PIN; a wrong PIN is refused; the setup code no longer works after the PIN is set
 - [ ] 2-Step Verification is on for the shop Gmail
 - [ ] Delete the test request (Owner → request → delete) and test chat before handing over
 - [ ] Note in your records: domain renewal date, shop Gmail, repo name, care-plan start date
