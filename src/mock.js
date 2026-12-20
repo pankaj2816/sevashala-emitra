@@ -1,0 +1,49 @@
+/* Browser demo storage: same functions as the Google backend, kept in localStorage. */
+function mockDb() {
+  const K = 'mcc-emitra-v2';
+  let D = null;
+  try { D = JSON.parse(localStorage.getItem(K) || 'null'); } catch (e) { D = null; }
+  const fresh = !D;
+  if (!D) D = { cfg: { next: 1001, shop: Object.assign(JSON.parse(JSON.stringify(CLIENT_SHOP)), { pin: CLIENT_DEMO_PIN, hours: Object.assign({}, CLIENT_SHOP.hours, { on: true }), visits: Object.assign({}, CLIENT_SHOP.visits, { on: true }) }), services: seedServices(), updates: [] }, req: {}, files: {}, fseq: 1 };
+  const save = () => { try { localStorage.setItem(K, JSON.stringify(D)); } catch (e) { throw new Error('FULL'); } };
+  const cp = o => JSON.parse(JSON.stringify(o));
+  const TOK = {}, TRY = {};
+  const db = {
+    cfg: () => cp(D.cfg), setCfg: c => { D.cfg = cp(c); save(); },
+    get: id => D.req[id] ? cp(D.req[id]) : null,
+    all: () => Object.values(D.req).map(cp),
+    put: r => { D.req[r.id] = cp(r); save(); },
+    del: id => { delete D.req[id]; save(); },
+    nextId: () => { const n = D.cfg.next++; save(); return CLIENT_ID_PREFIX + '-' + n; },
+    saveFile: (folder, name, type, data) => { const id = 'f' + (D.fseq++); D.files[id] = { folder, type, data }; save(); return id; },
+    readFile: id => { const f = D.files[id]; return f ? { type: f.type, data: f.data } : { type: '', data: '' }; },
+    fileUrl: () => '',
+    trash: folder => { for (const k in D.files) if (D.files[k].folder === folder) delete D.files[k]; save(); },
+    hash: s => { let a = 2166136261, b = 5381, c = 7; for (let i = 0; i < s.length; i++) { const x = s.charCodeAt(i); a = Math.imul(a ^ x, 16777619) >>> 0; b = (Math.imul(b, 33) ^ x) >>> 0; c = (Math.imul(c, 31) + x) >>> 0; } return [a, b, c].map(v => v.toString(16).padStart(8, '0')).join(''); },
+    dropFile: id => { delete D.files[id]; save(); },
+    rand: () => { const a = new Uint32Array(4); crypto.getRandomValues(a); return Array.from(a).join('-'); },
+    tx: fn => fn(),
+    tries: k => (TRY[k] && Date.now() - TRY[k].t < 3600e3) ? TRY[k].n : 0,
+    bump: k => { const o = TRY[k] && Date.now() - TRY[k].t < 3600e3 ? TRY[k] : { n: 0, t: Date.now() }; o.n++; TRY[k] = o; },
+    now: () => Date.now(), locked: () => false, fail: () => {}, okLogin: () => {},
+    // Demo only: anyone is 'owner' and the PIN is the public demo PIN from client.json. The real site checks Google account + hashed PIN on the server.
+    isOwner: () => true, hasPin: () => true, checkPin: p => p === D.cfg.shop.pin, setPin: p => { D.cfg.shop.pin = p; for (const t in TOK) delete TOK[t]; save(); },
+    newToken: () => { const t = Math.random().toString(36).slice(2); TOK[t] = Date.now(); return t; },
+    useToken: (t, peek) => { if (!TOK[t] || Date.now() - TOK[t] > 15 * 60e3) return false; if (!peek) TOK[t] = Date.now(); return true; },
+    chatGet: id => D.chats && D.chats[id] ? cp(D.chats[id]) : null,
+    chatAll: () => Object.values(D.chats || {}).map(cp),
+    chatPut: c => { (D.chats = D.chats || {})[c.id] = cp(c); save(); },
+    chatDel: id => { if (D.chats) delete D.chats[id]; save(); },
+    visitGet: id => D.visits && D.visits[id] ? cp(D.visits[id]) : null,
+    visitAll: () => Object.values(D.visits || {}).map(cp),
+    visitPut: v => { (D.visits = D.visits || {})[v.id] = cp(v); save(); },
+    visitDel: id => { if (D.visits) delete D.visits[id]; save(); },
+    dropToken: t => { delete TOK[t]; },
+    // Demo: no email is really sent; alerts are only listed here
+    mailTo: () => 'demo (no email is sent)',
+    notify: (subject, body) => { (D.mails = D.mails || []).unshift({ t: Date.now(), subject, body }); D.mails = D.mails.slice(0, 20); save(); },
+    audit: what => { (D.audit = D.audit || []).unshift({ t: Date.now(), who: 'demo', what }); D.audit = D.audit.slice(0, 50); save(); },
+    auditList: () => cp(D.audit || [])
+  };
+  return { db, fresh };
+}

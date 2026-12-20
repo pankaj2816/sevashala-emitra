@@ -1,0 +1,162 @@
+{
+  "_help": "Sevashala site settings. Edit, then run: python build.py",
+  "shop": {
+    "name": "Sevashala",
+    "sub": "eMitra Kendra",
+    "logoLetter": "S",
+    "address": "Shop address, City, Rajasthan",
+    "phone": "",
+    "upiId": "",
+    "googleReviewLink": "",
+    "hours": {
+      "open": "10:00",
+      "close": "19:00",
+      "days": [1, 2, 3, 4, 5, 6],
+      "showClosedMessage": false
+    },
+    "visitBooking": { "on": false, "minutesPerVisit": 30, "peoplePerSlot": 2, "daysAhead": 7 }
+  },
+  "colors": { "primary": "#1f4e8c", "accent": "#ffb02e", "background": "#fbfaf7" },
+  "domain": "sevashala.pixeltocloud.com",
+  "google": { "account": "contactsevashala@gmail.com", "customerLink": "" },
+  "requestIdPrefix": "EM",
+  "demoPin": "123456",
+  "services": [
+    {
+      "id": "aadhaar",
+      "en": "Aadhaar update (address, name, DOB)",
+      "hi": "आधार अपडेट (पता, नाम, जन्मतिथि)",
+      "fee": 100,
+      "active": true,
+      "docs": [
+        { "en": "Aadhaar card", "hi": "आधार कार्ड" },
+        { "en": "Proof of address (bill or bank passbook)", "hi": "पते का प्रमाण (बिल या बैंक पासबुक)" },
+        { "en": "Proof of date of birth", "hi": "जन्मतिथि का प्रमाण", "optional": true }
+      ],
+      "fields": ["Aadhaar number", "Full name", "Father / husband name", "Date of birth", "New address", "Mobile"]
+    },
+    {
+      "id": "pan",
+      "en": "PAN card, new or correction",
+      "hi": "पैन कार्ड, नया या सुधार",
+      "fee": 150,
+      "active": true,
+      "docs": [
+        { "en": "Aadhaar card", "hi": "आधार कार्ड" },
+        { "en": "Passport size photo", "hi": "पासपोर्ट साइज़ फोटो" },
+        { "en": "Signature", "hi": "हस्ताक्षर" }
+      ],
+      "fields": ["Name as on Aadhaar", "Father name", "Date of birth", "Mobile", "Email"]
+    },
+    {
+      "id": "college",
+      "en": "College admission form",
+      "hi": "कॉलेज प्रवेश फॉर्म",
+      "fee": 100,
+      "active": true,
+      "docs": [
+        { "en": "10th marksheet", "hi": "10वीं की मार्कशीट" },
+        { "en": "12th marksheet", "hi": "12वीं की मार्कशीट" },
+        { "en": "Passport size photo", "hi": "पासपोर्ट साइज़ फोटो" },
+        { "en": "Signature", "hi": "हस्ताक्षर" },
+        { "en": "Jan Aadhaar card", "hi": "जन आधार कार्ड" },
+        { "en": "Caste certificate", "hi": "जाति प्रमाण पत्र", "optional": true }
+      ],
+      "fields": ["Student name", "Father name", "Mother name", "Date of birth", "Course", "Subjects", "Category", "Jan Aadhaar number"]
+    },
+    {
+      "id": "janaadhaar",
+      "en": "Jan Aadhaar, new or update",
+      "hi": "जन आधार, नया या अपडेट",
+      "fee": 50,
+      "active": true,
+      "docs": [
+        { "en": "Aadhaar of all family members", "hi": "परिवार के सभी सदस्यों का आधार" },
+        { "en": "Bank passbook", "hi": "बैंक पासबुक" },
+        { "en": "Ration card", "hi": "राशन कार्ड", "optional": true }
+      ],
+      "fields": ["Head of family", "Family members", "Bank account number", "IFSC"]
+    },
+    {
+      "id": "caste",
+      "en": "Caste certificate",
+      "hi": "जाति प्रमाण पत्र",
+      "fee": 70,
+      "active": true,
+      "docs": [
+        { "en": "Aadhaar card", "hi": "आधार कार्ड" },
+        { "en": "Jan Aadhaar card", "hi": "जन आधार कार्ड" },
+        { "en": "Father's caste certificate", "hi": "पिता का जाति प्रमाण पत्र", "optional": true },
+        { "en": "Self declaration", "hi": "स्व-घोषणा पत्र" }
+      ],
+      "fields": ["Applicant name", "Father name", "Caste", "Address"]
+    },
+    {
+      "id": "income",
+      "en": "Income certificate",
+      "hi": "आय प्रमाण पत्र",
+      "fee": 70,
+      "active": true,
+      "docs": [
+        { "en": "Aadhaar card", "hi": "आधार कार्ड" },
+        { "en": "Jan Aadhaar card", "hi": "जन आधार कार्ड" },
+        { "en": "Self declaration of income", "hi": "आय का स्व-घोषणा पत्र" }
+      ],
+      "fields": ["Applicant name", "Father name", "Annual income", "Address"]
+    },
+    {
+      "id": "domicile",
+      "en": "Domicile (Mool Niwas) certificate",
+      "hi": "मूल निवास प्रमाण पत्र",
+      "fee": 70,
+      "active": true,
+      "docs": [
+        { "en": "Aadhaar card", "hi": "आधार कार्ड" },
+        { "en": "Jan Aadhaar card", "hi": "जन आधार कार्ड" },
+        { "en": "School certificate", "hi": "स्कूल प्रमाण पत्र", "optional": true }
+      ],
+      "fields": ["Applicant name", "Father name", "Address", "Years living in Rajasthan"]
+    },
+    {
+      "id": "scholarship",
+      "en": "Scholarship form",
+      "hi": "छात्रवृत्ति फॉर्म",
+      "fee": 100,
+      "active": true,
+      "docs": [
+        { "en": "Previous year marksheet", "hi": "पिछले साल की मार्कशीट" },
+        { "en": "Fee receipt", "hi": "फीस रसीद" },
+        { "en": "Income certificate", "hi": "आय प्रमाण पत्र" },
+        { "en": "Bank passbook", "hi": "बैंक पासबुक" },
+        { "en": "Jan Aadhaar card", "hi": "जन आधार कार्ड" }
+      ],
+      "fields": ["Student name", "Institute", "Course", "Annual family income", "Bank account number"]
+    },
+    {
+      "id": "exam",
+      "en": "Job or exam form (RPSC, RSSB)",
+      "hi": "भर्ती या परीक्षा फॉर्म (RPSC, RSSB)",
+      "fee": 100,
+      "active": true,
+      "docs": [
+        { "en": "Passport size photo", "hi": "पासपोर्ट साइज़ फोटो" },
+        { "en": "Signature", "hi": "हस्ताक्षर" },
+        { "en": "10th marksheet", "hi": "10वीं की मार्कशीट" },
+        { "en": "Other qualification", "hi": "अन्य योग्यता", "optional": true },
+        { "en": "Caste certificate", "hi": "जाति प्रमाण पत्र", "optional": true }
+      ],
+      "fields": ["Candidate name", "Exam / post", "SSO ID", "Category", "Exam centre choice"]
+    },
+    {
+      "id": "bill",
+      "en": "Electricity or water bill payment",
+      "hi": "बिजली या पानी बिल भुगतान",
+      "fee": 20,
+      "active": true,
+      "docs": [
+        { "en": "Last bill or K number", "hi": "पिछला बिल या K नंबर" }
+      ],
+      "fields": ["K number / account number", "Amount"]
+    }
+  ]
+}

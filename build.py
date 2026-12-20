@@ -1,0 +1,162 @@
+# Builds one shop's website from client.json.
+#   python build.py                 (uses client.json)
+#   python build.py clients/abc.json (uses another config file)
+# Writes: index.html, demo.html, manifest.webmanifest, CNAME, app icons,
+#         apps-script/Index.html, apps-script/Core.gs, apps-script/Config.gs
+# Code.gs is not generated: it reads everything shop-specific from Config.gs.
+import html, json, os, re, sys
+
+d = os.path.dirname(os.path.abspath(__file__))
+r = lambda p: open(os.path.join(d, p), encoding='utf-8').read()
+def w(p, s):
+    os.makedirs(os.path.dirname(os.path.join(d, p)) or d, exist_ok=True)
+    open(os.path.join(d, p), 'w', encoding='utf-8', newline='\n').write(s)
+
+cfg_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(d, 'client.json')
+try:
+    C = json.load(open(cfg_path, encoding='utf-8'))
+except json.JSONDecodeError as e:
+    sys.exit(f'client.json is not valid JSON: {e}\n(Look for a missing comma or quote near that line.)')
+
+# ---------- check the config ----------
+errors, warns = [], []
+S = C.get('shop', {})
+name = str(S.get('name', '')).strip()
+sub = str(S.get('sub', '')).strip()
+logo = str(S.get('logoLetter', '') or name[:1]).strip()
+if not name: errors.append('shop.name is empty')
+if name == 'Your Shop Name': warns.append('shop.name is still "Your Shop Name"')
+if not 1 <= len(logo) <= 2: errors.append('shop.logoLetter must be 1 or 2 characters')
+phone = re.sub(r'[\s-]', '', str(S.get('phone', '')))
+if phone and not re.fullmatch(r'(\+91)?[6-9]\d{9}', phone): errors.append(f'shop.phone "{phone}" is not a 10-digit Indian mobile number')
+upi = str(S.get('upiId', '')).strip()
+if upi and not re.fullmatch(r'[\w.\-]{2,256}@[a-zA-Z][a-zA-Z0-9.]{1,64}', upi): errors.append(f'shop.upiId "{upi}" does not look like a UPI ID (name@bank)')
+if not upi: warns.append('shop.upiId is empty: customers will not see a UPI pay button (the owner can add it later in Settings)')
+review = str(S.get('googleReviewLink', '')).strip()
+if review and not review.startswith('https://'): errors.append('shop.googleReviewLink must start with https://')
+H = S.get('hours', {}) or {}
+V = S.get('visitBooking', {}) or {}
+for k in ('open', 'close'):
+    if H.get(k) and not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', H[k]): errors.append(f'shop.hours.{k} must look like 10:00 (24-hour)')
+col = C.get('colors', {})
+for k in ('primary', 'accent', 'background'):
+    if not re.fullmatch(r'#[0-9a-fA-F]{6}', str(col.get(k, ''))): errors.append(f'colors.{k} must be a colour like #1f4e8c')
+domain = str(C.get('domain', '')).strip().lower()
+domain = re.sub(r'^https?://', '', domain).strip('/')
+if domain and not re.fullmatch(r'([a-z0-9-]+\.)+[a-z]{2,}', domain): errors.append(f'domain "{domain}" is not a domain name like myshop.in')
+G = C.get('google', {})
+account = str(G.get('account', '')).strip().lower()
+if account and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[a-z]{2,}', account): errors.append('google.account must be an email address')
+api = str(G.get('customerLink', '')).strip()
+if api and not re.fullmatch(r'https://script\.google\.com/macros/s/[\w-]+/exec', api): errors.append('google.customerLink must be the Apps Script "Customers" web app URL ending in /exec')
+prefix = str(C.get('requestIdPrefix', 'EM')).strip().upper()
+if not re.fullmatch(r'[A-Z]{1,4}', prefix): errors.append('requestIdPrefix must be 1 to 4 English letters, like EM')
+pin = str(C.get('demoPin', '123456'))
+if not 6 <= len(pin) <= 32: errors.append('demoPin must be 6 to 32 characters')
+services, seen = [], set()
+for i, s in enumerate(C.get('services', [])):
+    sid = str(s.get('id', ''))
+    if not re.fullmatch(r'[a-z0-9_-]{2,30}', sid): errors.append(f'services[{i}].id "{sid}" must be lowercase letters/numbers, like "aadhaar"'); continue
+    if sid in seen: errors.append(f'services: id "{sid}" is used twice')
+    seen.add(sid)
+    try: fee = float(s.get('fee', 0))
+    except (TypeError, ValueError): errors.append(f'services "{sid}": fee must be a number'); continue
+    if not s.get('en'): errors.append(f'services "{sid}": "en" (English name) is empty')
+    o = {'id': sid, 'en': s.get('en', ''), 'hi': s.get('hi', ''), 'fee': int(fee) if fee == int(fee) else fee, 'active': s.get('active', True) is not False,
+         'fields': [str(f) for f in s.get('fields', [])],
+         'docs': [{'en': x.get('en', ''), 'hi': x.get('hi', ''), 'opt': bool(x.get('optional'))} for x in s.get('docs', [])]}
+    if s.get('cat'): o['cat'] = s['cat']
+    services.append(o)
+if not services: errors.append('services is empty: add at least one service')
+if errors:
+    for m in warns: print('WARNING:', m)
+    for m in errors: print('ERROR:', m)
+    sys.exit('Fix client.json and run build.py again. Nothing was written.')
+
+# ---------- colours (all shades are worked out from primary + accent + background) ----------
+def rgb(h): return [int(h[i:i + 2], 16) for i in (1, 3, 5)]
+def hexc(c): return '#' + ''.join(f'{max(0, min(255, round(v))):02x}' for v in c)
+def mix(a, b, t): a, b = rgb(a), rgb(b); return hexc([a[i] * (1 - t) + b[i] * t for i in range(3)])
+def lum(h): return sum(v * k for v, k in zip(rgb(h), (0.2126, 0.7152, 0.0722))) / 255
+P, A, B = col['primary'].lower(), col['accent'].lower(), col['background'].lower()
+TOK = {
+    'PRIMARY': P, 'ACCENT': A, 'BG': B,
+    'BG_D': mix(P, '#000000', .88), 'INK': mix(P, '#000000', .72), 'INK_D': mix(P, '#ffffff', .9),
+    'MUT': mix(P, '#666666', .8), 'MUT_D': mix(P, '#bbbbbb', .85), 'CARD_D': mix(P, '#000000', .82),
+    'LINE': mix(P, '#ffffff', .85), 'LINE_D': mix(P, '#222222', .75), 'LINE2': mix(P, '#ffffff', .78), 'LINE2_D': mix(P, '#333333', .7),
+    'PRIMARY_D': mix(P, '#ffffff', .45), 'SOFT': mix(P, B, .9), 'SOFT_D': mix(P, '#111111', .8),
+    'PRIMARY_DEEP': mix(P, '#000000', .7), 'TINT': mix(P, '#ffffff', .85),
+    'ACCENT_INK': mix(A, '#000000', .85) if lum(A) > .45 else '#ffffff',
+}
+if lum(P) > .45: warns.append(f'colors.primary {P} is light: white text on it may be hard to read. Pick a darker colour.')
+title = name + (' · ' + sub if sub else '')
+TOK.update({'NAME': html.escape(name), 'SUB': html.escape(sub), 'LOGO': html.escape(logo), 'TITLE': html.escape(title)})
+def fill(s):
+    s = re.sub(r'%%([A-Z_0-9]+)%%', lambda m: TOK[m.group(1)], s)
+    return s
+
+# ---------- data handed to the pages ----------
+shop = {'name': name, 'sub': sub, 'addr': str(S.get('address', '')).strip(), 'phone': phone, 'upi': upi, 'review': review,
+        'hours': {'on': bool(H.get('showClosedMessage')), 'open': H.get('open', '10:00'), 'close': H.get('close', '19:00'),
+                  'days': H.get('days', [1, 2, 3, 4, 5, 6]), 'msg': ''},
+        'visits': {'on': bool(V.get('on')), 'slot': V.get('minutesPerVisit', 30), 'per': V.get('peoplePerSlot', 2), 'ahead': V.get('daysAhead', 7)}}
+js = lambda o: json.dumps(o, ensure_ascii=False).replace('</', '<\\/')
+brand = '<script>window.BRAND=' + js({'name': name, 'sub': sub, 'logo': logo, 'idPrefix': prefix}) + ';</script>'
+
+shell, core, mock, app = r('src/shell.html'), r('src/core.js'), r('src/mock.js'), r('src/app.js')
+shell = fill(shell).replace('<!--BRAND-->', brand)
+app = fill(app)
+shell = shell.replace('<!--QR-->', '<script>\n' + r('src/vendor/qrcode.min.js') + '\n</script>')
+pwa = '<link rel="manifest" href="manifest.webmanifest">\n<link rel="apple-touch-icon" href="apple-touch-icon.png">\n<link rel="icon" type="image/png" href="icon-192.png">'
+seed = 'function seedServices() { return JSON.parse(JSON.stringify(CLIENT_SERVICES)); }'
+
+# demo.html: runs fully in the browser, starts empty (no sample customers)
+demo_cfg = ('const CLIENT_SHOP = ' + js(shop) + ', CLIENT_DEMO_PIN = ' + js(pin) + ', CLIENT_ID_PREFIX = ' + js(prefix) +
+            ', CLIENT_SERVICES = ' + js(services) + ';\n' + seed)
+demo = shell.replace('<!--PWA-->', pwa).replace('<!--MOCK-->', '<script>\n' + demo_cfg + '\n' + core + '\n' + mock + '\nwindow.MOCK = makeCore(mockDb().db);\n</script>').replace('<!--APP-->', app)
+w('demo.html', demo)
+
+# index.html: the real site on the shop's domain. Until the Google customer link is in client.json it is a copy of the demo.
+if api:
+    pub0 = {'shop': {k: shop[k] for k in ('name', 'sub', 'addr', 'phone', 'upi', 'hours', 'review', 'visits')},
+            'services': [s for s in services if s['active']], 'updates': [], 'dates': []}
+    site = shell.replace('<!--PWA-->', pwa).replace('<!--MOCK-->', '<script>window.API_URL=' + js(api) + ';window.PUB0=' + js(pub0) + ';</script>').replace('<!--APP-->', app)
+else:
+    warns.append('google.customerLink is empty, so index.html is a PREVIEW (same as demo.html). Add the link and build again to go live.')
+    site = demo
+w('index.html', site)
+
+# Google Apps Script files
+w('apps-script/Index.html', shell.replace('<!--PWA-->', '').replace('<!--MOCK-->', '').replace('<!--APP-->', app))
+w('apps-script/Core.gs', core)
+w('apps-script/Config.gs', '/* Made by build.py from client.json. Do not edit here: edit client.json and build again. */\n'
+  'const CLIENT = ' + json.dumps({'shop': shop, 'googleAccount': account, 'idPrefix': prefix, 'services': services}, ensure_ascii=False, indent=1) + ';\n' + seed.replace('CLIENT_SERVICES', 'CLIENT.services') + '\n')
+
+# phone app files
+w('manifest.webmanifest', json.dumps({
+    'name': title.replace(' · ', ' '), 'short_name': name[:12], 'description': 'Government forms without the queue: send documents, check and sign, pay by UPI, book a visit.',
+    'start_url': './', 'scope': './', 'display': 'standalone', 'background_color': B, 'theme_color': P,
+    'icons': [{'src': 'icon-192.png', 'sizes': '192x192', 'type': 'image/png'}, {'src': 'icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
+              {'src': 'icon-maskable-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'}]}, ensure_ascii=False, indent=2) + '\n')
+if domain: w('CNAME', domain + '\n')
+elif os.path.exists(os.path.join(d, 'CNAME')): os.remove(os.path.join(d, 'CNAME'))
+
+# app icons in the shop's colours (needs Pillow: pip install pillow)
+try:
+    from PIL import Image, ImageDraw
+    def icon(size, pad, path):
+        k = 4; N = size * k; im = Image.new('RGB', (N, N), P); g = ImageDraw.Draw(im)
+        u = N * (1 - 2 * pad) / 512; ox = oy = N * pad
+        X = lambda v: ox + v * u
+        g.rounded_rectangle([X(140), X(102), X(372), X(410)], radius=22 * u, fill='#ffffff')
+        g.rounded_rectangle([X(140), X(102), X(372), X(164)], radius=22 * u, fill=A); g.rectangle([X(140), X(140), X(372), X(164)], fill=A)
+        for y, x2 in ((208, 290), (244, 316), (282, 264)): g.rounded_rectangle([X(170), X(y - 8), X(x2), X(y + 8)], radius=8 * u, fill=TOK['TINT'])
+        g.ellipse([X(270), X(308), X(352), X(390)], fill=P)
+        g.line([(X(290), X(348)), (X(306), X(364)), (X(334), X(332))], fill='#ffffff', width=round(14 * u), joint='curve')
+        im.resize((size, size), Image.LANCZOS).save(os.path.join(d, path), optimize=True)
+    icon(192, 0, 'icon-192.png'); icon(512, 0, 'icon-512.png'); icon(512, .1, 'icon-maskable-512.png'); icon(180, 0, 'apple-touch-icon.png')
+except ImportError:
+    warns.append('Pillow is not installed, so the app icons were NOT recoloured. Run: pip install pillow   then build again.')
+
+print('Built for', title, '| domain:', domain or '(none yet)', '| live Google link:', 'yes' if api else 'no (preview only)')
+for m in warns: print('WARNING:', m)

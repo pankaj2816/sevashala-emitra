@@ -1,0 +1,509 @@
+/* eMitra portal: shared business logic.
+   Runs inside Google Apps Script (real site, storage = Google Sheet + Drive)
+   and in the browser demo (storage = localStorage). `db` is the storage adapter. */
+/* Starting services and fees come from client.json (seedServices() is written by build.py into Config.gs and the demo). */
+function makeCore(db) {
+  const KEEP_DAYS = 30, MAX_LOOKUP_FAILS = 8;
+  const MAX_REQ_BYTES = 15e6, MAX_REQ_PER_MOBILE = 5, MAX_REQ_PER_HOUR = 30;   // new requests: total upload size, and per hour
+  const T = (s, n) => String(s == null ? '' : s).trim().slice(0, n || 300);
+  const E = m => { throw new Error(m); };
+  const tx = fn => (db.tx ? db.tx(fn) : fn());   // short write lock; file uploads happen outside it
+  let C = null;                                   // config, read once per call
+  const cfg = () => C || (C = db.cfg());
+  const setCfg = c => { db.setCfg(c); C = c; };
+  // Owner check happens only here, on the server, on every call: the shop's Google account (real site) + a login session.
+  // peek: background checks (new chat messages) do not keep the login alive, so it still ends after 15 minutes without use
+  const owner = (tok, peek) => { if (!db.isOwner()) E('NOTOWNER'); if (!db.useToken(String(tok || ''), peek)) E('SESSION'); };
+  const au = what => { try { db.audit(what); } catch (e) {} };
+  // Customer access needs request ID + mobile + the 6-digit access code given when the request was sent.
+  // Wrong tries are counted per request ID + mobile number; after 8 wrong tries that pair is locked for an hour
+  // (counted in a fixed one-hour window). Someone who does not know the customer's mobile cannot lock them out.
+  const cust = (id, mobile, key) => {
+    id = T(id, 20).toUpperCase().replace(/\s/g, '');
+    const k = 'look:' + id + ':' + T(mobile, 10).replace(/\D/g, '');
+    if ((db.tries ? db.tries(k) : 0) >= MAX_LOOKUP_FAILS) E('TRIES');
+    const r = db.get(id);
+    if (!r || r.mobile !== T(mobile, 10) || (r.key && r.key !== T(key, 10))) { if (db.bump) db.bump(k); E('NOTFOUND'); }
+    return r;
+  };
+  const mark = (r, s, by) => { r.status = s; r.log.push({ t: db.now(), s, by }); if (s === 'done') r.doneAt = db.now(); };
+  const code = r => {
+    const h = db.hash(JSON.stringify([r.id, r.svc, r.name, r.mobile, r.form, r.fee, r.preview ? r.preview.name : '', r.sign ? r.sign.name : '', r.sign ? r.sign.at : '', r.sign ? r.sign.img : ''])).slice(0, 12).toUpperCase();
+    return h.slice(0, 4) + '-' + h.slice(4, 8) + '-' + h.slice(8, 12);
+  };
+  // Only photos (JPEG, PNG) and PDF are accepted
+  const OKTYPE = /^data:(image\/jpeg|image\/png|application\/pdf);base64,[A-Za-z0-9+/=]+$/;
+  const checkFiles = list => (list || []).slice(0, 12).map(d => {
+    if (!d || !OKTYPE.test(d.data || '')) E('FILE');
+    if (d.data.length > 2.2e6) E('BIG');
+    return d;
+  });
+  const saveFiles = (rid, list) => checkFiles(list).map(d => {
+    const type = d.data.slice(5, d.data.indexOf(';')), name = T(d.name, 120).replace(/[\\/:*?"<>|]/g, '_') || 'file';
+    return { label: T(d.label, 120), name, type, id: db.saveFile(rid, name, type, d.data) };
+  });
+  const drop = list => (list || []).forEach(f => { if (f && f.id && db.dropFile) db.dropFile(f.id); });
+  // read-modify-write one request under the lock
+  const mut = (id, fn) => tx(() => { const r = db.get(id) || E('NOTFOUND'); const out = fn(r); db.put(r); return out; });
+  const svcOf = id => cfg().services.find(x => x.id === id);
+  const svcName = r => { const s = svcOf(r.svc); return s ? { en: s.en, hi: s.hi } : r.svcN || { en: 'Service (removed)', hi: 'सेवा (हटाई गई)' }; };
+  const svcDocs = r => { const s = svcOf(r.svc); return s ? s.docs : (r.docs || []).map(d => ({ en: d.label, hi: '', opt: false })); };
+  /* Shop hours (Indian time). When "on", the chat tells visitors when the shop is closed and when it opens again. */
+  const hoursOf = h => {
+    h = h || {}; const tm = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : '';
+    return { on: !!h.on, open: tm(h.open) || '10:00', close: tm(h.close) || '19:00',
+      days: Array.isArray(h.days) ? [...new Set(h.days.map(Number).filter(d => d >= 0 && d <= 6))].sort() : [1, 2, 3, 4, 5, 6], msg: T(h.msg, 200) };
+  };
+  // Visit booking settings: slot length in minutes, people per slot, days ahead customers can book
+  const visitsOf = v => { v = v || {}; const n = (x, ok, d) => ok.includes(Number(x)) ? Number(x) : d;
+    return { on: !!v.on, slot: n(v.slot, [15, 20, 30, 60], 30), per: Math.min(10, Math.max(1, Math.round(Number(v.per)) || 2)), ahead: n(v.ahead, [3, 7, 14, 30], 7) }; };
+  const okLink = u => /^https:\/\/[^\s<>"'`]{4,300}$/.test(u || '');
+  const pubShop = () => { const s = cfg().shop; return { name: s.name, sub: s.sub, addr: s.addr, phone: s.phone, upi: s.upi, hours: hoursOf(s.hours), review: okLink(s.review) ? s.review : '', visits: visitsOf(s.visits) }; };
+  const ownShop = () => Object.assign(pubShop(), { chatEmail: cfg().shop.chatEmail !== false });
+  // Ready-made chat replies for the owner (editable in Chats > Edit quick replies)
+  const QUICK0 = ['Namaste! Thank you for your message. I will reply shortly.',
+    'Please choose your service on this website and upload the documents. I will prepare the form and send it to you to check and sign.',
+    'Your form is ready. Please open your request on this website, check it and sign.',
+    'Your work is done. You can see the receipt on this website under your request.',
+    'Please come to the shop with your original documents.',
+    'नमस्ते! संदेश के लिए धन्यवाद। जल्दी ही जवाब दिया जाएगा।',
+    'कृपया इस वेबसाइट पर अपनी सेवा चुनें और दस्तावेज़ अपलोड करें। फॉर्म तैयार करके आपको जाँचने और साइन करने के लिए भेजा जाएगा।'];
+  const quickOf = c => Array.isArray(c.quick) ? c.quick : QUICK0;
+  const forCustomer = r => ({
+    id: r.id, key: r.key || '', svc: r.svc, svcName: svcName(r), svcDocs: svcDocs(r), name: r.name, mobile: r.mobile, status: r.status, created: r.created, fee: r.fee,
+    form: r.form, msg: r.msg, appNo: r.appNo, purged: !!r.purged,
+    docs: r.docs.map(d => ({ label: d.label, name: d.name })),
+    preview: r.preview ? { name: r.preview.name } : null, receipt: r.receipt ? { name: r.receipt.name } : null,
+    sign: r.sign ? { name: r.sign.name, at: r.sign.at } : null,
+    sigImg: r.sign && r.sign.img ? db.readFile(r.sign.img).data : '',
+    ack: r.ack, ackOk: !!r.ack && (r.purged ? !!r.ackOkAtPurge : code(r) === r.ack.code), pay: r.pay, payBad: r.payBad || null,
+    voided: (r.voided || []).map(v => ({ code: v.code, name: v.name, at: v.at, why: v.why }))
+  });
+  const forOwner = r => Object.assign(forCustomer(r), {
+    note: r.note, log: r.log, consent: r.consent,
+    docs: r.docs.map(d => ({ label: d.label, name: d.name, type: d.type, id: d.id, url: db.fileUrl(d.id) })),
+    preview: r.preview ? Object.assign({ url: db.fileUrl(r.preview.id) }, r.preview) : null,
+    receipt: r.receipt ? Object.assign({ url: db.fileUrl(r.receipt.id) }, r.receipt) : null
+  });
+  /* Chat: any visitor can start a private chat with the owner. The visitor's browser keeps the chat ID and a long secret key;
+     only that browser and the owner can read the chat. Chats are deleted 30 days after the last message. */
+  const CHAT_MAX_MSGS = 100, CHAT_TEXT = 400;
+  const chatOf = (id, key) => {
+    id = T(id, 20).toUpperCase(); const k = 'chat:' + id;
+    // the chat key is a long random secret, so the right key always works; only wrong tries are limited
+    const c = db.chatGet(id);
+    if (c && key && c.key === T(key, 64)) return c;
+    if ((db.tries ? db.tries(k) : 0) >= MAX_LOOKUP_FAILS) E('TRIES');
+    if (db.bump) db.bump(k); E('CHAT');
+    return c;
+  };
+  const forVisitor = c => ({ id: c.id, name: c.name, msgs: c.msgs.map(m => ({ t: m.t, by: m.by, text: m.text })), unread: c.unreadV || 0 });
+  const chatSum = c => { const m = c.msgs[c.msgs.length - 1] || {}; return { id: c.id, name: c.name, mobile: c.mobile, created: c.created, last: c.last, lastText: T(m.text, 80), lastBy: m.by || '', unread: c.unreadO || 0, count: c.msgs.length }; };
+  const chatMut = (id, fn) => tx(() => { const c = db.chatGet(id) || E('CHAT'); const out = fn(c); db.chatPut(c); return out; });
+  const addMsg = (c, by, text) => {
+    c.msgs.push({ t: db.now(), by, text });
+    if (c.msgs.length > CHAT_MAX_MSGS) c.msgs = c.msgs.slice(-CHAT_MAX_MSGS);
+    c.last = db.now();
+    if (by === 'v') c.unreadO = (c.unreadO || 0) + 1; else c.unreadV = (c.unreadV || 0) + 1;
+  };
+  const chatText = t => { t = T(t, CHAT_TEXT); return t || E('MSG'); };
+  /* Email alert to the shop's Google account for a new chat message: at most one email per chat every 30 minutes,
+     at most 20 an hour for the whole site. A failed email never stops the chat. */
+  const MAIL_GAP = 30 * 60e3;
+  const one = v => String(v || '').replace(/[\r\n\t]+/g, ' ').trim();
+  const mailOwner = (subject, body) => {
+    if (!db.notify || cfg().shop.chatEmail === false) return;
+    if ((db.tries ? db.tries('chatmail') : 0) >= 20) return;
+    try { db.notify(subject, body); if (db.bump) db.bump('chatmail'); } catch (e) {}
+  };
+  const chatMail = (c, text, first) => mailOwner((first ? 'New chat from ' : 'New chat message from ') + one(c.name).slice(0, 60),
+    'New message on your eMitra website chat.\n\nFrom: ' + one(c.name) + '\nMobile: ' + (c.mobile || 'not given') + '\nMessage:\n' + text +
+    '\n\nTo reply, open your owner link, log in and go to Chats.\nYou get at most one email per chat every 30 minutes. You can turn these emails off in Settings.' +
+    '\n\nवेबसाइट चैट पर नया संदेश। जवाब देने के लिए संचालक लिंक खोलें और चैट में जाएँ।');
+
+  /* Dates in Indian time (the shop's time), as text like 2026-12-16 and 10:30 */
+  const istOf = t => new Date(t + 330 * 60e3);
+  const dayStr = t => istOf(t).toISOString().slice(0, 10);
+  const okDate = d => /^\d{4}-\d{2}-\d{2}$/.test(d || '') && !isNaN(Date.parse(d + 'T00:00:00Z')) && new Date(d + 'T00:00:00Z').toISOString().slice(0, 10) === d;
+  const toMin = t => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+  const toHM = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+
+  /* Last dates for forms and exams, shown on the home page with days left */
+  const datesOf = c => (Array.isArray(c.dates) ? c.dates : []);
+  const pubDates = () => { const t = dayStr(db.now()); return datesOf(cfg()).filter(d => d.date >= t).sort((a, b) => a.date < b.date ? -1 : 1).slice(0, 8); };
+
+  /* Visit booking: customers pick a time to come to the shop, inside the shop hours.
+     The visitor's browser keeps the booking ID and a secret key, so only they (and the owner) can see or cancel it. */
+  const visitOf = (id, key) => {
+    id = T(id, 20).toUpperCase(); const k = 'visit:' + id;
+    // the booking key is a long random secret, so the right key always works; only wrong tries are limited
+    const v = db.visitGet(id);
+    if (v && key && v.key === T(key, 64)) return v;
+    if ((db.tries ? db.tries(k) : 0) >= MAX_LOOKUP_FAILS) E('TRIES');
+    if (db.bump) db.bump(k); E('VISIT');
+    return v;
+  };
+  const forBooker = v => ({ id: v.id, name: v.name, mobile: v.mobile, date: v.date, time: v.time, svcName: v.svcName || null, note: v.note, status: v.status });
+  const slotsFrom = (list, now) => {
+    const sh = cfg().shop, h = hoursOf(sh.hours), vs = visitsOf(sh.visits), o = toMin(h.open), c = toMin(h.close);
+    const taken = {}; list.filter(v => v.status === 'booked').forEach(v => { taken[v.date + ' ' + v.time] = (taken[v.date + ' ' + v.time] || 0) + 1; });
+    const today = dayStr(now), nowMin = istOf(now).getUTCHours() * 60 + istOf(now).getUTCMinutes(), days = [];
+    for (let i = 0; i < vs.ahead; i++) {
+      const d = istOf(now + i * 864e5), date = d.toISOString().slice(0, 10), wd = d.getUTCDay();
+      if (!h.days.includes(wd)) continue;
+      const slots = [];
+      for (let m = o; m + vs.slot <= c; m += vs.slot) {
+        if (date === today && m < nowMin + 30) continue;   // at least 30 minutes from now
+        const t = toHM(m); slots.push({ t, free: Math.max(0, vs.per - (taken[date + ' ' + t] || 0)) });
+      }
+      if (slots.length) days.push({ date, wd, slots });
+    }
+    return { on: vs.on, slot: vs.slot, days };
+  };
+
+  const newKey = () => String(parseInt(db.hash(db.rand() + ':' + db.now()).slice(0, 10), 16) % 1e6).padStart(6, '0');
+
+  const api = {
+    getPublic() { const c = cfg(); return { shop: pubShop(), services: c.services.filter(s => s.active), updates: c.updates.slice(0, 5), dates: pubDates() }; },
+
+    // ---- visit booking: customer side ----
+    visitSlots() { const vs = visitsOf(cfg().shop.visits); if (!vs.on) return { on: false, days: [] }; return slotsFrom(db.visitAll(), db.now()); },
+    visitBook(p) {
+      p = p || {};
+      if (!visitsOf(cfg().shop.visits).on) E('NOVISIT');
+      if (p.website) E('DETAILS');   // hidden field that only spam robots fill in
+      const name = T(p.name, 60), mobile = T(p.mobile, 10), date = T(p.date, 10), time = T(p.time, 5);
+      if (!name || !/^[6-9]\d{9}$/.test(mobile)) E('DETAILS');
+      const s = p.svc ? cfg().services.find(x => x.id === p.svc && x.active) : null;
+      if ((db.tries ? db.tries('visitnew') : 0) >= 40) E('BUSY');
+      const v = tx(() => {
+        const all = db.visitAll(), today = dayStr(db.now());
+        const day = slotsFrom(all, db.now()).days.find(d => d.date === date), slot = day && day.slots.find(x => x.t === time);
+        if (!slot) E('SLOT'); if (slot.free < 1) E('SLOTFULL');
+        // at most 2 upcoming visits for one mobile number
+        if (all.filter(x => x.mobile === mobile && x.status === 'booked' && x.date >= today).length >= 2) E('VISITMAX');
+        if (db.bump) db.bump('visitnew');
+        const v = { id: 'V-' + db.hash(db.rand() + ':' + db.now()).slice(0, 6).toUpperCase(), key: (db.hash(db.rand() + '|v1') + db.hash(db.rand() + '|v2')).slice(0, 32),
+          name, mobile, date, time, svc: s ? s.id : '', svcName: s ? { en: s.en, hi: s.hi } : null, note: T(p.note, 200), status: 'booked', created: db.now() };
+        db.visitPut(v); return v;
+      });
+      mailOwner('Visit booked: ' + one(name).slice(0, 60) + ', ' + date + ' ' + time,
+        'A customer booked a visit on your eMitra website.\n\nName: ' + one(name) + '\nMobile: ' + mobile + '\nDate: ' + date + '\nTime: ' + time +
+        (s ? '\nFor: ' + s.en : '') + (v.note ? '\nNote: ' + v.note : '') + '\n\nSee all visits in your owner link under Visits.\n\nवेबसाइट पर दुकान आने का समय बुक हुआ। संचालक लिंक में "विज़िट" देखें।');
+      return { id: v.id, key: v.key, visit: forBooker(v) };
+    },
+    visitGet(id, key) { return forBooker(visitOf(id, key)); },
+    visitCancel(id, key) {
+      const v0 = visitOf(id, key);
+      return forBooker(tx(() => { const v = db.visitGet(v0.id) || E('VISIT'); if (v.status !== 'booked') E('STATE'); v.status = 'cancelled'; v.by = 'customer'; db.visitPut(v); return v; }));
+    },
+
+    // ---- visit booking: owner side ----
+    ownerVisits(tok, peek) { owner(tok, peek); return db.visitAll().map(v => { const o = forBooker(v); o.created = v.created; o.by = v.by || ''; return o; }).sort((a, b) => (a.date + a.time < b.date + b.time ? -1 : 1)); },
+    ownerVisitAct(tok, id, a) {
+      owner(tok);
+      if (!['done', 'noshow', 'cancelled', 'booked'].includes(a)) E('ACTION');
+      const v = tx(() => { const v = db.visitGet(id) || E('VISIT'); v.status = a; if (a === 'cancelled') v.by = 'owner'; db.visitPut(v); return v; });
+      au('Visit ' + id + ': ' + a); const o = forBooker(v); o.created = v.created; o.by = v.by || ''; return o;
+    },
+
+    // ---- last dates (owner) ----
+    ownerSaveDate(tok, d) {
+      owner(tok); d = d || {};
+      const en = T(d.en, 120) || E('NAME'), date = T(d.date, 10);
+      if (!okDate(date)) E('DATE');
+      const svc = d.svc && cfg().services.some(x => x.id === d.svc) ? T(d.svc, 40) : '';
+      const out = tx(() => {
+        const c = db.cfg(); c.dates = datesOf(c);
+        const old = d.id ? c.dates.find(x => String(x.id) === String(d.id)) : null;
+        if (old) Object.assign(old, { en, hi: T(d.hi, 120), date, svc });
+        else { if (c.dates.length >= 30) E('DATEMAX'); c.dates.push({ id: 'd' + db.hash(db.rand() + ':' + db.now()).slice(0, 10), en, hi: T(d.hi, 120), date, svc }); }
+        c.dates.sort((a, b) => a.date < b.date ? -1 : 1);
+        setCfg(c); return c.dates;
+      });
+      au('Saved last date: ' + en); return out;
+    },
+    ownerDelDate(tok, id) { owner(tok); const out = tx(() => { const c = db.cfg(); c.dates = datesOf(c).filter(x => String(x.id) !== String(id)); setCfg(c); return c.dates; }); au('Removed last date'); return out; },
+
+    createRequest(p) {
+      p = p || {};
+      const s = cfg().services.find(x => x.id === p.svc && x.active) || E('SERVICE');
+      const name = T(p.name, 80), mobile = T(p.mobile, 10);
+      if (!name || !/^[6-9]\d{9}$/.test(mobile)) E('DETAILS');
+      if (!p.consent) E('CONSENT');
+      if (p.website) E('DETAILS');   // hidden field that only spam robots fill in
+      // check everything before saving any file
+      const list = checkFiles(p.docs), have = new Set(list.map(d => T(d.label, 120)));
+      if (s.docs.some(d => !d.opt && !have.has(d.en))) E('DOCS');
+      if (list.reduce((n, d) => n + d.data.length, 0) > MAX_REQ_BYTES) E('BIG');
+      // limits so a robot cannot fill the shop's Google Drive: per mobile number and for the whole site, per hour
+      const km = 'reqmob:' + mobile;
+      if ((db.tries ? db.tries(km) : 0) >= MAX_REQ_PER_MOBILE || (db.tries ? db.tries('reqnew') : 0) >= MAX_REQ_PER_HOUR) E('BUSY');
+      if (db.bump) { db.bump(km); db.bump('reqnew'); }
+      const id = tx(() => db.nextId());
+      const r = { id, key: newKey(), svc: s.id, svcN: { en: s.en, hi: s.hi }, name, mobile, note: T(p.note, 500), consent: { text: T(p.consentText, 400), at: db.now() },
+        docs: [], status: 'new', created: db.now(), fee: Number(s.fee) || 0, form: {}, preview: null, msg: '', sign: null, ack: null,
+        pay: null, appNo: '', receipt: null, voided: [], log: [] };
+      r.docs = saveFiles(r.id, list);
+      mark(r, 'new', 'customer');
+      tx(() => db.put(r));
+      return { id: r.id, key: r.key };
+    },
+    getRequest(id, m, k) { return forCustomer(cust(id, m, k)); },
+    getFile(id, m, k, which) {
+      const r = cust(id, m, k), f = which === 'receipt' ? r.receipt : r.preview;
+      if (!f || !f.id) E('NOTFOUND');
+      return Object.assign({ name: f.name }, db.readFile(f.id));
+    },
+    custResend(id, m, k, docs) {
+      const r0 = cust(id, m, k); if (r0.status !== 'correction') E('STATE');
+      const saved = saveFiles(r0.id, docs);
+      if (!saved.length) E('DOCS');
+      try {
+        return forCustomer(mut(r0.id, r => {
+          if (r.status !== 'correction') E('STATE');
+          saved.forEach(d => { const j = r.docs.findIndex(x => x.label === d.label); if (j >= 0) { drop([r.docs[j]]); r.docs[j] = d; } else r.docs.push(d); });
+          r.msg = ''; mark(r, 'new', 'customer'); return r;
+        }));
+      } catch (e) { drop(saved); throw e; }
+    },
+    custIssue(id, m, k, text) {
+      const r0 = cust(id, m, k), t = T(text, 500) || E('MSG');
+      return forCustomer(mut(r0.id, r => {
+        if (r.status !== 'preview') E('STATE');
+        r.note = (r.note ? r.note + '\n' : '') + 'Customer asked to change: ' + t;
+        mark(r, 'review', 'customer'); return r;
+      }));
+    },
+    custSign(id, m, k, p) {
+      const r0 = cust(id, m, k); if (r0.status !== 'preview') E('STATE');
+      p = p || {};
+      const n = T(p.name, 80);
+      if (!n || !p.ok || !/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(p.img || '') || p.img.length > 6e5) E('SIGN');
+      const at = db.now(), img = db.saveFile('approvals', r0.id + '-' + at + '.png', 'image/png', p.img);
+      try {
+        return forCustomer(mut(r0.id, r => {
+          if (r.status !== 'preview') E('STATE');
+          r.sign = { name: n, at, img };
+          r.ack = { code: '', id: r.id, svcName: svcName(r), name: r.name, mobile: r.mobile, form: JSON.parse(JSON.stringify(r.form)), fee: r.fee,
+            preview: r.preview ? r.preview.name : '', consent: T(p.consentText, 400), signName: n, at, shop: cfg().shop.name };
+          r.ack.code = code(r);
+          mark(r, 'signed', 'customer');
+          if (r.pay) mark(r, 'paid', 'customer');   // already paid before a reopen: go straight back to paid
+          return r;
+        }));
+      } catch (e) { drop([{ id: img }]); throw e; }
+    },
+    custPaid(id, m, k, utr) {
+      const r0 = cust(id, m, k);
+      if (!/^\d{12}$/.test(T(utr, 12))) E('UTR');
+      return forCustomer(mut(r0.id, r => {
+        if (r.status !== 'signed') E('STATE');
+        r.pay = { utr: T(utr, 12), at: db.now(), mode: 'upi', ok: false }; r.payBad = null;
+        mark(r, 'paid', 'customer'); return r;
+      }));
+    },
+
+    // ---- chat: visitor side ----
+    chatStart(p) {
+      p = p || {};
+      if (p.website) E('DETAILS');   // hidden field that only spam robots fill in
+      const name = T(p.name, 60), mobile = T(p.mobile, 10).replace(/\D/g, ''), text = chatText(p.text);
+      if (!name || (mobile && !/^[6-9]\d{9}$/.test(mobile))) E('CHATDETAILS');
+      // at most 30 new chats an hour for the whole site (stops a robot from filling the sheet)
+      if ((db.tries ? db.tries('chatnew') : 0) >= 30) E('BUSY');
+      if (db.bump) db.bump('chatnew');
+      const c = { id: 'CH-' + db.hash(db.rand() + ':' + db.now()).slice(0, 8).toUpperCase(), key: (db.hash(db.rand() + '|k1') + db.hash(db.rand() + '|k2')).slice(0, 32),
+        name, mobile, created: db.now(), last: db.now(), unreadO: 0, unreadV: 0, mailAt: db.now(), msgs: [] };
+      addMsg(c, 'v', text);
+      tx(() => db.chatPut(c));
+      chatMail(c, text, true);
+      return { id: c.id, key: c.key, chat: forVisitor(c) };
+    },
+    chatGet(id, key) {
+      const c = chatOf(id, key);
+      if (c.unreadV) chatMut(c.id, x => { x.unreadV = 0; });   // write only when there is something new
+      return forVisitor(c);
+    },
+    chatSend(id, key, text) {
+      const c0 = chatOf(id, key), t = chatText(text);
+      let mail = false;
+      const c = chatMut(c0.id, c => {
+        // at most 8 messages a minute from one visitor
+        if (c.msgs.filter(m => m.by === 'v' && m.t > db.now() - 60e3).length >= 8) E('SLOW');
+        addMsg(c, 'v', t); c.unreadV = 0;
+        if (!c.mailAt || db.now() - c.mailAt >= MAIL_GAP) { c.mailAt = db.now(); mail = true; }
+        return c;
+      });
+      if (mail) chatMail(c, t, false);
+      return forVisitor(c);
+    },
+
+    // ---- chat: owner side ----
+    ownerChats(tok, peek) { owner(tok, peek); return db.chatAll().map(chatSum).sort((a, b) => b.last - a.last); },
+    ownerChat(tok, id, peek) {
+      owner(tok, peek);
+      const c0 = db.chatGet(id) || E('CHAT');
+      const c = c0.unreadO ? chatMut(id, c => { c.unreadO = 0; return c; }) : c0;
+      return Object.assign(chatSum(c), { msgs: c.msgs, seenByVisitor: !c.unreadV });
+    },
+    ownerChatSend(tok, id, text) {
+      owner(tok); const t = chatText(text);
+      const c = chatMut(id, c => { addMsg(c, 'o', t); c.unreadO = 0; return c; });
+      return Object.assign(chatSum(c), { msgs: c.msgs, seenByVisitor: !c.unreadV });
+    },
+    ownerSaveQuick(tok, list) {
+      owner(tok);
+      const q = (Array.isArray(list) ? list : []).map(x => T(x, CHAT_TEXT)).filter(Boolean).slice(0, 20);
+      tx(() => { const c = db.cfg(); c.quick = q; setCfg(c); });
+      au('Saved quick replies'); return q;
+    },
+    ownerTestEmail(tok) {
+      owner(tok);
+      if (!db.notify) E('MAIL');
+      try { db.notify('Test: eMitra chat email alerts', 'This is a test. Chat email alerts from your eMitra website reach this inbox.\n\nयह जाँच के लिए भेजा गया ईमेल है।'); } catch (e) { E('MAIL'); }
+      au('Sent test email'); return db.mailTo ? db.mailTo() : '';
+    },
+    ownerChatDel(tok, id) { owner(tok); tx(() => { db.chatGet(id) || E('CHAT'); db.chatDel(id); }); au('Deleted chat ' + id); return true; },
+
+    ownerStatus() { return { isOwner: db.isOwner(), hasPin: db.hasPin() }; },
+    ownerSetPin(pin) { if (!db.isOwner()) E('NOTOWNER'); if (db.hasPin()) E('STATE'); if (!/^\S{6,32}$/.test(String(pin))) E('PINFMT'); db.setPin(String(pin)); au('PIN created, logged in'); return db.newToken(); },
+    ownerLogin(pin) {
+      if (!db.isOwner()) E('NOTOWNER');
+      if (db.locked()) { au('Login blocked (too many wrong PINs)'); E('LOCKED'); }
+      if (!db.checkPin(String(pin || ''))) { db.fail(); au('Wrong PIN'); E('PIN'); }
+      if (db.okLogin) db.okLogin();
+      au('Logged in'); return db.newToken();
+    },
+    ownerLogout(tok) { db.dropToken(String(tok || '')); au('Logged out'); return true; },
+    ownerPing(tok) { owner(tok); return true; },   // keeps the login alive while the owner is typing
+    ownerLog(tok) { owner(tok); return db.auditList(); },
+    ownerList(pin) {
+      owner(pin);
+      return db.all().map(r => ({ id: r.id, name: r.name, mobile: r.mobile, svc: r.svc, svcName: svcName(r), status: r.status, created: r.created, fee: r.fee, paid: !!(r.pay && r.pay.ok), payAt: r.pay ? r.pay.at : 0 })).sort((a, b) => b.created - a.created);
+    },
+    ownerCfg(pin) { owner(pin); const c = cfg(); return { shop: ownShop(), services: c.services, updates: c.updates, quick: quickOf(c), dates: datesOf(c), mailTo: db.mailTo ? db.mailTo() : '' }; },
+    ownerGet(pin, id) { owner(pin); return forOwner(db.get(id) || E('NOTFOUND')); },
+    ownerFile(pin, id, fid) {
+      owner(pin);
+      const r = db.get(id) || E('NOTFOUND');
+      const f = [...r.docs, r.preview, r.receipt].filter(Boolean).find(x => x.id && x.id === fid) || E('NOTFOUND');
+      return Object.assign({ name: f.name }, db.readFile(f.id));
+    },
+    ownerAct(pin, id, a, p) {
+      owner(pin);
+      p = p || {};
+      const editing = ['new', 'review', 'correction', 'preview'];
+      if (a === 'delete') { tx(() => { db.get(id) || E('NOTFOUND'); db.del(id); }); db.trash(id); au('Deleted ' + id); return null; }
+      // a file upload is saved before taking the lock
+      let file = null;
+      if (a === 'previewFile' || a === 'receipt') { const r0 = db.get(id) || E('NOTFOUND'); file = saveFiles(r0.id, [p.file])[0] || E('FILE'); }
+      try {
+        const r = mut(id, r => {
+          const st = r.status, can = (...s) => s.includes(st) || E('STATE');
+          const grab = () => {
+            if (p.form) { const o = {}; Object.keys(p.form).slice(0, 40).forEach(k => { o[T(k, 80)] = T(p.form[k], 300); }); r.form = o; }
+            if (p.fee !== undefined && p.fee !== '' && !isNaN(p.fee)) r.fee = Math.max(0, Number(p.fee));
+          };
+          switch (a) {
+            case 'draft': can(...editing); grab(); if (st === 'new') mark(r, 'review', 'owner'); break;
+            case 'preview': can(...editing); grab(); r.msg = T(p.msg, 500); mark(r, 'preview', 'owner'); break;
+            case 'fix': can(...editing); grab(); r.msg = T(p.msg, 500) || E('MSG'); mark(r, 'correction', 'owner'); break;
+            case 'previewFile': can(...editing); grab(); drop([r.preview]); r.preview = file; break;
+            case 'confirmPay': can('paid'); if (!r.pay) E('PAY'); r.pay.ok = true; r.log.push({ t: db.now(), s: 'paid', by: 'owner' }); break;
+            case 'payBad': {   // UTR not found in the bank: back to "signed" so the customer can pay again
+              can('paid'); if (!r.pay || r.pay.ok) E('STATE');
+              r.payBad = { utr: r.pay.utr, at: db.now(), why: T(p.msg, 300) };
+              r.pay = null; mark(r, 'signed', 'owner'); break;
+            }
+            case 'cash': can('signed'); r.pay = { utr: 'CASH', at: db.now(), mode: 'cash', ok: true }; r.payBad = null; mark(r, 'paid', 'owner'); break;
+            case 'submitted': can('paid'); if (!r.pay || !r.pay.ok) E('PAY'); r.appNo = T(p.appNo, 60); mark(r, 'submitted', 'owner'); break;
+            case 'receipt': can('submitted', 'done'); drop([r.receipt]); r.receipt = file; break;
+            case 'done': can('submitted'); if (p.msg) r.msg = T(p.msg, 500); mark(r, 'done', 'owner'); break;
+            case 'reopen': {
+              can('signed', 'paid');
+              const why = T(p.why, 300) || E('MSG');
+              (r.voided = r.voided || []).push({ code: r.ack && r.ack.code, name: r.sign && r.sign.name, at: db.now(), why });
+              r.sign = null; r.ack = null; r.msg = why; mark(r, 'review', 'owner'); break;
+            }
+            default: E('ACTION');
+          }
+          return r;
+        });
+        au(a + ' ' + r.id); return forOwner(r);
+      } catch (e) { if (file) drop([file]); throw e; }
+    },
+    ownerSaveService(pin, s) {
+      owner(pin); s = s || {};
+      const o = { id: T(s.id, 40) || ('s' + db.now().toString(36)), en: T(s.en, 120) || E('NAME'), hi: T(s.hi, 120), fee: Math.max(0, Number(s.fee) || 0), active: !!s.active, cat: ['id', 'cert', 'edu', 'bill', 'other'].includes(s.cat) ? s.cat : 'other',
+        docs: (s.docs || []).slice(0, 20).map(d => ({ en: T(d.en, 120), hi: T(d.hi, 120), opt: !!d.opt })).filter(d => d.en),
+        fields: (s.fields || []).slice(0, 30).map(f => T(f, 80)).filter(Boolean) };
+      const out = tx(() => { const c = db.cfg(); const i = c.services.findIndex(x => x.id === o.id); if (i >= 0) c.services[i] = o; else c.services.push(o); setCfg(c); return c.services; });
+      au('Saved service: ' + o.en); return out;
+    },
+    ownerDelService(pin, sid) { owner(pin); const out = tx(() => { const c = db.cfg(); c.services = c.services.filter(s => s.id !== sid); setCfg(c); return c.services; }); au('Deleted service ' + sid); return out; },
+    ownerSaveUpdate(pin, u) {
+      owner(pin); u = u || {};
+      const en = T(u.en, 300) || E('MSG');
+      const out = tx(() => {
+        const c = db.cfg();
+        const old = u.id ? c.updates.find(x => String(x.id) === String(u.id)) : null;
+        if (old) Object.assign(old, { en, hi: T(u.hi, 300), date: T(u.date, 20) || old.date });
+        else { c.updates.unshift({ id: db.now(), date: T(u.date, 20), en, hi: T(u.hi, 300) }); c.updates = c.updates.slice(0, 20); }
+        setCfg(c); return c.updates;
+      });
+      au('Saved update'); return out;
+    },
+    ownerAddUpdate(pin, u) { return api.ownerSaveUpdate(pin, Object.assign({}, u, { id: '' })); },
+    ownerDelUpdate(pin, uid) { owner(pin); const out = tx(() => { const c = db.cfg(); c.updates = c.updates.filter(u => String(u.id) !== String(uid)); setCfg(c); return c.updates; }); au('Removed update'); return out; },
+    ownerSaveShop(pin, s) {
+      owner(pin); s = s || {};
+      // shop hours: closing time must be after opening time, and at least one day open
+      const hrs = s.hours ? hoursOf(s.hours) : null, vis = s.visits ? visitsOf(s.visits) : null;
+      if (hrs && (hrs.on || (vis && vis.on)) && (!hrs.days.length || hrs.close <= hrs.open)) E('HOURS');
+      const review = s.review === undefined ? undefined : T(s.review, 300);
+      if (review && !okLink(review)) E('LINK');
+      let tok = '';
+      if (s.newPin) {   // changing the PIN needs the current PIN, and logs out every other session
+        if (!/^\S{6,32}$/.test(String(s.newPin))) E('PINFMT');
+        if (!db.checkPin(String(s.curPin || ''))) { au('PIN change refused (wrong current PIN)'); E('CURPIN'); }
+        db.setPin(String(s.newPin)); tok = db.newToken(); au('PIN changed, other sessions logged out');
+      }
+      tx(() => {
+        const c = db.cfg();
+        Object.assign(c.shop, { name: T(s.name, 80) || c.shop.name, sub: T(s.sub, 80), addr: T(s.addr, 200), phone: T(s.phone, 20), upi: T(s.upi, 80) });
+        if (s.chatEmail !== undefined) c.shop.chatEmail = !!s.chatEmail;
+        if (hrs) c.shop.hours = hrs;
+        if (vis) c.shop.visits = vis;
+        if (review !== undefined) c.shop.review = review;
+        setCfg(c);
+      });
+      au('Saved settings'); return { shop: ownShop(), tok };
+    },
+    /* Runs daily: 30 days after a job is completed, deletes the documents, the signature picture and the form details.
+       Also deletes chats 30 days after their last message, and visit bookings 30 days after the visit date.
+       Kept: request ID, name, mobile, service, dates, and the approval code (with a note that it matched at deletion time). */
+    purgeOld() {
+      const cut = db.now() - KEEP_DAYS * 864e5; let n = 0;
+      db.all().forEach(r0 => {
+        if (r0.status !== 'done' || !r0.doneAt || r0.doneAt >= cut || r0.purged) return;
+        db.trash(r0.id);
+        mut(r0.id, r => {
+          r.ackOkAtPurge = !!r.ack && code(r) === r.ack.code;
+          if (r.sign && r.sign.img) { drop([{ id: r.sign.img }]); r.sign.img = ''; }
+          r.docs = r.docs.map(d => ({ label: d.label, name: d.name, id: '' })); r.preview = r.preview ? { name: r.preview.name, id: '' } : null; r.receipt = r.receipt ? { name: r.receipt.name, id: '' } : null;
+          r.form = {}; if (r.ack) r.ack.form = {}; r.note = ''; r.purged = true;
+          r.log.push({ t: db.now(), s: 'done', by: 'auto-delete' }); return r;
+        });
+        n++;
+      });
+      // chats: deleted 30 days after the last message
+      if (db.chatAll) db.chatAll().forEach(c => { if (c.last < cut) { tx(() => db.chatDel(c.id)); n++; } });
+      // visit bookings: deleted 30 days after the visit date
+      const dcut = dayStr(cut);
+      if (db.visitAll) db.visitAll().forEach(v => { if (v.date < dcut) { tx(() => db.visitDel(v.id)); n++; } });
+      return n;
+    }
+  };
+  return api;
+}

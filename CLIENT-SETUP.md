@@ -1,0 +1,124 @@
+# New client setup (for PixelToCloud)
+
+About 1 to 2 hours per shop, most of it waiting for the domain and HTTPS. You need: a computer with Python 3, your GitHub account, and 15 minutes on a call with the shop owner for the Google part.
+
+**Collect from the owner first:** shop name, the small line under it (e.g. "eMitra Kendra" or "Cyber Cafe"), address, mobile / WhatsApp number, UPI ID, opening hours and days, services they offer with their fees, two brand colours they like, the domain they want, and their shop Gmail (or make a new one with them).
+
+---
+
+## 1. Copy the template
+
+1. Open `github.com/pankaj2816/emitra-portal-template` → **Use this template** → **Create a new repository**.
+2. Name it after the shop, e.g. `sevapoint-emitra`. Choose **Public**. (Free GitHub Pages needs a public repo. Nothing secret is in it: no PIN, no passwords, no customer data. All customer data lives in the shop's Google Drive.)
+3. Clone it to your computer: `git clone https://github.com/pankaj2816/sevapoint-emitra`
+4. Once only, on your computer: `pip install pillow` (used to colour the app icons).
+
+## 2. Configure `client.json`
+
+Open `client.json` and fill in:
+
+- `shop.name`, `shop.sub`, `shop.logoLetter` (1 or 2 English letters)
+- `shop.address`, `shop.phone` (10-digit mobile), `shop.upiId` (e.g. `sevapoint@okaxis`)
+- `shop.hours` (24-hour times; days 0 = Sunday … 6 = Saturday), `shop.visitBooking.on` if they want visit booking
+- `colors.primary` (dark, for the header; white text sits on it), `colors.accent` (bright, for buttons), `colors.background` (very light)
+- `services`: delete the ones they don't offer, change `fee`, add new ones by copying a block. Each `id` must be unique, lowercase, no spaces.
+- Leave `domain`, `google.account` and `google.customerLink` empty for now.
+
+Then run:
+
+```
+python build.py
+```
+
+It checks every value and tells you exactly what to fix. Open `demo.html` in your browser to check the look (owner PIN = `demoPin`, default `123456`).
+
+Commit and push:
+
+```
+git add -A && git commit -m "Set up for Seva Point" && git push
+```
+
+In the repo on GitHub: **Settings → Pages → Build and deployment → Deploy from a branch → `main` / `(root)` → Save**. In a minute the preview is at `https://pankaj2816.github.io/sevapoint-emitra/`. You can send this link to the owner to approve the look before going live.
+
+## 3. Google setup (with the owner, on a computer)
+
+Do this logged in to **the shop's Gmail**, not yours, so the documents and data belong to the shop.
+
+1. Turn on **2-Step Verification** for that Gmail (myaccount.google.com → Security).
+2. Follow **SETUP.md → Steps 1 to 6**: new project on script.google.com, paste the 4 files from `apps-script/` (`Code.gs`, `Core.gs`, `Config.gs`, `Index.html`), run **setup**, then make the two deployments:
+   - **Customers** link: Execute as **Me**, access **Anyone**
+   - **Owner** link: Execute as **Me**, access **Only myself**
+3. Also run **testEmail** once so chat and visit email alerts work.
+4. Put the details in `client.json`:
+   - `google.account`: the shop's Gmail
+   - `google.customerLink`: the **Customers** link (ends in `/exec`)
+5. Run `python build.py` again. Because `google.account` is now set, **paste the new `apps-script/Config.gs` into the Apps Script project** again, then **Deploy → Manage deployments → pencil → Version: New version → Deploy** for **both** deployments (the links stay the same).
+6. Commit and push. `index.html` is now the live site, talking to the shop's Google account.
+
+Keep the **owner link** out of the repo and out of WhatsApp groups. Bookmark it on the owner's phone and PC only.
+
+## 4. Domain
+
+### Option A: the shop's own domain
+
+1. Buy the domain (e.g. `sevapoint.in`) and bill it at cost. Registering it in the shop's name is better for them; if you register it, keep the login in your password manager and note the renewal date.
+2. At the domain seller's DNS settings add:
+
+   | Type | Name / Host | Value |
+   |---|---|---|
+   | A | `@` | `185.199.108.153` |
+   | A | `@` | `185.199.109.153` |
+   | A | `@` | `185.199.110.153` |
+   | A | `@` | `185.199.111.153` |
+   | CNAME | `www` | `pankaj2816.github.io` |
+
+   Delete any old "parking" A records for `@`.
+3. In `client.json` set `"domain": "sevapoint.in"`, run `python build.py` (this writes the `CNAME` file), commit and push.
+4. GitHub repo → **Settings → Pages → Custom domain** → `sevapoint.in` → Save. When the DNS check is green (minutes to a few hours), tick **Enforce HTTPS**.
+
+### Option B: a free subdomain of pixeltocloud.com (no domain to buy)
+
+Use this when the shop does not want its own domain yet, e.g. `sevashala.pixeltocloud.com`.
+
+1. In `client.json` set `"domain": "sevashala.pixeltocloud.com"`, run `python build.py`, commit and push.
+2. Wherever **pixeltocloud.com's DNS** is managed (the registrar, or Cloudflare / Hostinger if the nameservers point there), add **one** record:
+
+   | Type | Name / Host | Value |
+   |---|---|---|
+   | CNAME | `sevashala` | `pankaj2816.github.io` |
+
+   Only this one CNAME. No A records, and nothing else on pixeltocloud.com changes, so your main website keeps working. If the DNS is on Cloudflare, set the record to **DNS only** (grey cloud), or GitHub cannot issue the HTTPS certificate.
+3. GitHub repo → **Settings → Pages → Custom domain** → `sevashala.pixeltocloud.com` → Save. When the check is green, tick **Enforce HTTPS**.
+4. Once only, for safety: GitHub → your profile **Settings → Pages → Add a domain** → `pixeltocloud.com`, and add the TXT record GitHub shows. This "verifies" the domain so nobody else's GitHub repo can ever claim a `*.pixeltocloud.com` subdomain.
+
+Each shop gets its own subdomain and its own repo. Later, if the shop buys its own domain, change `domain` in `client.json`, follow Option A, and delete the old CNAME record.
+
+## 5. Hand over to the owner
+
+1. Open the **owner link** on the owner's phone (signed in to the shop Gmail) → **Owner** → create their **PIN**. You never need to know it.
+2. In **Settings**, check UPI ID, phone, shop hours, visit booking and paste the **Google review link** if they have a Google Business profile.
+3. Show them: Requests, Chats, Visits, Services (change fees), Updates (notices and form last dates).
+4. Give them SETUP.md (it has a Hindi section) or walk through it.
+
+## 6. Go-live checklist
+
+- [ ] `python build.py` shows **live Google link: yes** and no ERROR lines
+- [ ] No "Your Shop Name" or sample text anywhere on the site
+- [ ] `https://<domain>` opens with the padlock (HTTPS); for an own domain, `www.<domain>` also works
+- [ ] Header shows the right name, logo letter and colours; footer shows address, phone and "Developed by www.pixeltocloud.com"
+- [ ] Services and fees are correct, in English and हिंदी
+- [ ] Send a test request from your phone with a photo: it appears in **Owner → Requests**, and the files are in the "eMitra portal data (private)" Drive folder
+- [ ] From the owner side, send a form preview → sign on the customer side → **Pay by UPI** opens the UPI app with the shop's UPI ID and the right amount (cancel before paying, or pay ₹1 for a ₹1 test service)
+- [ ] Start a chat as a customer: the owner gets the email alert and can reply
+- [ ] Book a visit (if turned on) and see it in **Owner → Visits**
+- [ ] "Add to phone" works on Android, with the shop-coloured icon
+- [ ] Owner link opens only on the shop Gmail; it asks for the PIN; a wrong Gmail is refused
+- [ ] 2-Step Verification is on for the shop Gmail
+- [ ] Delete the test request (Owner → request → delete) and test chat before handing over
+- [ ] Note in your records: domain renewal date, shop Gmail, repo name, care-plan start date
+
+## Updating a shop later
+
+- **Change of fees, services, UPI, hours:** the owner does it in the dashboard. No code change.
+- **Change of name, colours or domain:** edit `client.json`, `python build.py`, push. If the name changed, also paste the new `apps-script/Config.gs` and `Index.html` and deploy a new version.
+- **New features from the template:** copy `src/`, `build.py` and `apps-script/Code.gs` from the template into the shop's repo (keep their `client.json`), build, push, then paste the 4 `apps-script` files into their Apps Script project and deploy a new version of both links.
