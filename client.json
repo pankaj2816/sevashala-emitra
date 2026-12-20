@@ -18,7 +18,7 @@
   },
   "colors": { "primary": "#1f4e8c", "accent": "#ffb02e", "background": "#fbfaf7" },
   "domain": "sevashala.pixeltocloud.com",
-  "google": { "account": "contactsevashala@gmail.com", "customerLink": "https://script.google.com/macros/s/AKfycbzwL_eB-c7ooF-MezO6jiCa3akCjgxGVcmb-nzg2kJC5Iwmyxh9xkdUdU3H3Qt-fVIgGw/exec" },
+  "google": { "account": "contactsevashala@gmail.com", "customerLink": "https://script.google.com/macros/s/AKfycbzwL_eB-c7ooF-MezO6jiCa3akCjgxGVcmb-nzg2kJC5Iwmyxh9xkdUdU3H3Qt-fVIgGw/exec", "signInClientId": "" },
   "requestIdPrefix": "EM",
   "demoPin": "123456",
   "services": [

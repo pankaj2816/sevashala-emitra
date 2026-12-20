@@ -29,6 +29,7 @@ const CLIENT = {
   }
  },
  "googleAccount": "contactsevashala@gmail.com",
+ "googleClientId": "",
  "idPrefix": "EM",
  "services": [
   {

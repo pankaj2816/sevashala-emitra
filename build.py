@@ -49,6 +49,9 @@ account = str(G.get('account', '')).strip().lower()
 if account and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[a-z]{2,}', account): errors.append('google.account must be an email address')
 api = str(G.get('customerLink', '')).strip()
 if api and not re.fullmatch(r'https://script\.google\.com/macros/s/[\w-]+/exec', api): errors.append('google.customerLink must be the Apps Script "Customers" web app URL ending in /exec')
+gcid = str(G.get('signInClientId', '')).strip()
+if gcid and not re.fullmatch(r'[\w-]+\.apps\.googleusercontent\.com', gcid): errors.append('google.signInClientId must be a Google OAuth client ID ending in .apps.googleusercontent.com')
+if gcid and not account: errors.append('google.account is needed when google.signInClientId is set (only that Google account can open owner tools)')
 prefix = str(C.get('requestIdPrefix', 'EM')).strip().upper()
 if not re.fullmatch(r'[A-Z]{1,4}', prefix): errors.append('requestIdPrefix must be 1 to 4 English letters, like EM')
 pin = str(C.get('demoPin', '123456'))
@@ -101,7 +104,7 @@ shop = {'name': name, 'sub': sub, 'addr': str(S.get('address', '')).strip(), 'ph
                   'days': H.get('days', [1, 2, 3, 4, 5, 6]), 'msg': ''},
         'visits': {'on': bool(V.get('on')), 'slot': V.get('minutesPerVisit', 30), 'per': V.get('peoplePerSlot', 2), 'ahead': V.get('daysAhead', 7)}}
 js = lambda o: json.dumps(o, ensure_ascii=False).replace('</', '<\\/')
-brand = '<script>window.BRAND=' + js({'name': name, 'sub': sub, 'logo': logo, 'idPrefix': prefix}) + ';</script>'
+brand = '<script>window.BRAND=' + js({'name': name, 'sub': sub, 'logo': logo, 'idPrefix': prefix, 'gcid': gcid, 'gacct': account if gcid else ''}) + ';</script>'
 
 shell, core, mock, app = r('src/shell.html'), r('src/core.js'), r('src/mock.js'), r('src/app.js')
 shell = fill(shell).replace('<!--BRAND-->', brand)
@@ -120,6 +123,7 @@ w('demo.html', demo)
 if api:
     pub0 = {'shop': {k: shop[k] for k in ('name', 'sub', 'addr', 'phone', 'upi', 'hours', 'review', 'visits')},
             'services': [s for s in services if s['active']], 'updates': [], 'dates': []}
+    if not gcid: warns.append('google.signInClientId is empty, so owner login on the website is OFF (the Google owner link still works). See CLIENT-SETUP.md step 3B.')
     site = shell.replace('<!--PWA-->', pwa).replace('<!--MOCK-->', '<script>window.API_URL=' + js(api) + ';window.PUB0=' + js(pub0) + ';</script>').replace('<!--APP-->', app)
 else:
     warns.append('google.customerLink is empty, so index.html is a PREVIEW (same as demo.html). Add the link and build again to go live.')
@@ -130,7 +134,7 @@ w('index.html', site)
 w('apps-script/Index.html', shell.replace('<!--PWA-->', '').replace('<!--MOCK-->', '').replace('<!--APP-->', app))
 w('apps-script/Core.gs', core)
 w('apps-script/Config.gs', '/* Made by build.py from client.json. Do not edit here: edit client.json and build again. */\n'
-  'const CLIENT = ' + json.dumps({'shop': shop, 'googleAccount': account, 'idPrefix': prefix, 'services': services}, ensure_ascii=False, indent=1) + ';\n' + seed.replace('CLIENT_SERVICES', 'CLIENT.services') + '\n')
+  'const CLIENT = ' + json.dumps({'shop': shop, 'googleAccount': account, 'googleClientId': gcid, 'idPrefix': prefix, 'services': services}, ensure_ascii=False, indent=1) + ';\n' + seed.replace('CLIENT_SERVICES', 'CLIENT.services') + '\n')
 
 # phone app files
 w('manifest.webmanifest', json.dumps({

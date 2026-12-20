@@ -55,11 +55,21 @@ Do this logged in to **the shop's Gmail**, not yours, so the documents and data 
 5. Run `python build.py` again. Because `google.account` is now set, **paste the new `apps-script/Config.gs` into the Apps Script project** again, then **Deploy → Manage deployments → pencil → Version: New version → Deploy** for **both** deployments (the links stay the same).
 6. Commit and push. `index.html` is now the live site, talking to the shop's Google account.
 
+### 3B. Google sign-in for the owner login (needed for `/#owner`)
+
+Owner login on the website has two steps: **Sign in with Google** as the shop Gmail (Google's account chooser, so other signed-in Gmails don't matter), then the **PIN**. Without this client ID, owner login on the website stays off. Free, about 5 minutes, signed in as the **shop Gmail**:
+
+1. Open console.cloud.google.com (accept the Google Cloud terms the first time) → project menu → **New project**, name it e.g. `<shop> website` → **Create**, and select it.
+2. Menu → **Google Auth Platform** (APIs & Services → OAuth consent screen) → **Get started**. App name: the shop name. Support email: the shop Gmail. Audience: **External**. Contact email: the shop Gmail. Agree → **Create**.
+3. **Audience** → **Publish app** → Confirm (sign-in only asks for name and email, so Google needs no review).
+4. **Clients** → **Create client** → type **Web application**, name `website`. **Authorized JavaScript origins** → add `https://<domain>` (exactly, no `/` at the end; add `https://www.<domain>` too for an own domain). **Create**, then copy the **Client ID** (ends in `.apps.googleusercontent.com`). It is not a secret.
+5. Put it in `client.json` as `google.signInClientId`, run `python build.py`, paste the new `Code.gs` (first time only), `Config.gs` and `Index.html` into Apps Script, run **checkGoogleSignIn** once and **Allow** the new permission, then deploy a **New version** of **both** deployments. Commit and push.
+
 Keep the **owner link** out of the repo and out of WhatsApp groups. Bookmark it on the owner's phone and PC only.
 
-**Owner setup code:** when **setup** runs, the Execution log shows a 10-character **owner setup code**. Note it and give it only to the owner: they need it once, with a new PIN, at `https://<domain>/#owner`. Lost it, or the owner forgot the PIN? Run **resetOwnerPin** in the editor for a new code.
+**Owner setup code:** when **setup** runs, the Execution log shows a 10-character **owner setup code**. Note it and give it only to the owner: they need it once, after signing in with Google, to create their PIN at `https://<domain>/#owner`. Lost it, or the owner forgot the PIN? Run **resetOwnerPin** in the editor for a new code.
 
-**Signed in to several Gmails?** Google only opens the Apps Script editor and the Google owner link for the account signed in *first* in that browser ("Sorry, unable to open the file at present"). For your setup work use an Incognito window signed in to the shop Gmail only. Owners don't have this problem: they log in on the website at `/#owner`.
+**Signed in to several Gmails?** Google only opens the Apps Script editor and the Google owner link for the account signed in *first* in that browser ("Sorry, unable to open the file at present"). For your setup work use an Incognito window signed in to the shop Gmail only. Owners don't have this problem: they log in on the website at `/#owner`, where Google's account chooser lets them pick the shop Gmail.
 
 ## 4. Domain
 
@@ -99,7 +109,7 @@ Each shop gets its own subdomain and its own repo. Later, if the shop buys its o
 
 ## 5. Hand over to the owner
 
-1. On the owner's phone open `https://<domain>/#owner`, enter the **setup code**, and let the owner create their **PIN** (8 to 32 characters). You never need to know it. Bookmark `/#owner` on their phone and PC.
+1. On the owner's phone open `https://<domain>/#owner`, tap **Sign in with Google** and pick the shop Gmail, enter the **setup code**, and let the owner create their **PIN** (8 to 32 characters). You never need to know it. Bookmark `/#owner` on their phone and PC.
 2. In **Settings**, check UPI ID, phone, shop hours, visit booking and paste the **Google review link** if they have a Google Business profile.
 3. Show them: Requests, Chats, Visits, Services (change fees), Updates (notices and form last dates).
 4. Give them SETUP.md (it has a Hindi section) or walk through it.
@@ -116,7 +126,7 @@ Each shop gets its own subdomain and its own repo. Later, if the shop buys its o
 - [ ] Start a chat as a customer: the owner gets the email alert and can reply
 - [ ] Book a visit (if turned on) and see it in **Owner → Visits**
 - [ ] "Add to phone" works on Android, with the shop-coloured icon
-- [ ] `https://<domain>/#owner` asks for the PIN; a wrong PIN is refused; the setup code no longer works after the PIN is set
+- [ ] `https://<domain>/#owner` first asks for Google sign-in; another Gmail is refused ("not the shop's Google account"); then it asks for the PIN; a wrong PIN is refused; the setup code no longer works after the PIN is set
 - [ ] 2-Step Verification is on for the shop Gmail
 - [ ] Delete the test request (Owner → request → delete) and test chat before handing over
 - [ ] Note in your records: domain renewal date, shop Gmail, repo name, care-plan start date

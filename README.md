@@ -20,6 +20,7 @@ Setting up a new shop: follow **[CLIENT-SETUP.md](CLIENT-SETUP.md)**.
 | `domain` | The shop's domain, like `myshop.in`. Written to `CNAME` for GitHub Pages |
 | `google.account` | The shop's Google account (Gmail). Only this account can open the owner dashboard |
 | `google.customerLink` | The Apps Script "Customers" web app URL (ends in `/exec`). Empty = the site is a preview |
+| `google.signInClientId` | Google sign-in client ID for the website owner login (CLIENT-SETUP.md 3B). Empty = owner login on the website is off |
 | `requestIdPrefix` | Letters before request numbers, like `EM` → `EM-1001` |
 | `demoPin` | Owner PIN for the browser demo only (the real site has its own PIN, never in the code) |
 | `services` | The starting list of services: English and Hindi name, fee (₹), documents needed (`"optional": true` for optional ones) and form fields |
