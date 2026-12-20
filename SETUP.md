@@ -37,6 +37,15 @@ The site already does this on its own:
 - Changing the PIN (Settings) needs the **current PIN**, and logs out every other device that was logged in.
 - While the owner is typing a long form, the login stays alive. Unsaved form details are also kept in that browser until they are saved.
 
+## "Sorry, unable to open the file at present" on the owner link
+
+This is a Google limit, not a fault in the website: the owner link (and the Apps Script editor) only opens for the Google account that is signed in **first** in that browser. If you are signed in to more than one Gmail (for example your own and the shop's), Google opens the link with the wrong one and shows this error. Changing `/u/1/` or `/u/3/` in the address does not help.
+
+Fix, pick one:
+- **Best:** use the owner link on a phone or browser where **only the shop Gmail** is signed in.
+- **On a shared computer:** make a separate Chrome profile for the shop (Chrome → profile icon → **Add** → sign in with the shop Gmail only) and bookmark the owner link there.
+- **Quick test:** open an **Incognito window** (Ctrl+Shift+N), go to the owner link, and sign in with the shop Gmail only.
+
 ## Customer privacy
 
 - When a customer sends documents, they get a **request ID and a 6-digit code**. To see their request they need the ID, their mobile number and this code. The code is also shown to the owner on the request page, and is included in the WhatsApp message he sends from there.
@@ -119,3 +128,5 @@ Please do these once:
 **विज़िट बुकिंग, आखिरी तारीखें, ऐप आइकन और Google रिव्यू:** (1) **विज़िट बुकिंग:** ग्राहक **विज़िट बुक करें** दबाकर दुकान के समय में खाली समय चुनते हैं। आप **संचालक → विज़िट** में देखकर **आ गए**, **नहीं आए** या **रद्द** चुनें। **सेटिंग्स → विज़िट बुकिंग** में चालू करें; यह **दुकान का समय** वाले दिन और समय इस्तेमाल करता है। बुकिंग Sheet के नए **Visits** टैब में अपने आप सेव होती हैं और विज़िट के 30 दिन बाद हट जाती हैं। (2) **आखिरी तारीखें:** **संचालक → सूचनाएँ** में किसी फॉर्म की आखिरी तारीख जोड़ें; होम पेज पर उलटी गिनती और **अभी आवेदन करें** बटन दिखेगा। (3) **ऐप आइकन:** ग्राहक होम पेज पर **फ़ोन में जोड़ें** दबाकर वेबसाइट को फ़ोन की होम स्क्रीन पर जोड़ सकते हैं। (4) **Google रिव्यू:** **सेटिंग्स → Google रिव्यू** में अपना रिव्यू लिंक डालें। काम पूरा होने पर ग्राहक को **Google पर रेटिंग दें** बटन दिखेगा।
 
 **ध्यान दें:** "eMitra portal data (private)" फ़ोल्डर और Sheet किसी के साथ शेयर न करें। PIN भूल जाएँ तो Apps Script में **Project Settings** → **Script Properties** → `PIN_HASH` हटाएँ, अगली बार नया PIN बनाने को कहेगा। संचालक टूल केवल दुकान के Google खाते से खुलते हैं, इसलिए PIN पता होने पर भी कोई और लॉगिन नहीं कर सकता।
+
+**"Sorry, unable to open the file at present" दिखे तो:** यह Google की सीमा है। संचालक लिंक केवल उसी Google खाते से खुलता है जो उस ब्राउज़र में **सबसे पहले** साइन इन हो। अगर एक से ज़्यादा Gmail साइन इन हैं तो यह गलती आती है। हल: संचालक लिंक उस फ़ोन/ब्राउज़र में खोलें जहाँ **केवल दुकान का Gmail** साइन इन हो, या Chrome में दुकान के लिए अलग प्रोफ़ाइल बनाएँ, या Incognito विंडो (Ctrl+Shift+N) में केवल दुकान के Gmail से साइन इन करके खोलें।

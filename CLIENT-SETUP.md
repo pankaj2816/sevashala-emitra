@@ -57,6 +57,8 @@ Do this logged in to **the shop's Gmail**, not yours, so the documents and data 
 
 Keep the **owner link** out of the repo and out of WhatsApp groups. Bookmark it on the owner's phone and PC only.
 
+**Signed in to several Gmails?** Google only opens the owner link and the Apps Script editor for the account signed in *first* in that browser; otherwise you get "Sorry, unable to open the file at present". Do the Google setup in an Incognito window or a separate Chrome profile signed in to the shop Gmail only, and tell the owner to use the owner link where only the shop Gmail is signed in (see SETUP.md).
+
 ## 4. Domain
 
 ### Option A: the shop's own domain
