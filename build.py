@@ -1,7 +1,7 @@
 # Builds one shop's website from client.json.
 #   python build.py                 (uses client.json)
 #   python build.py clients/abc.json (uses another config file)
-# Writes: index.html, demo.html, manifest.webmanifest, CNAME, app icons,
+# Writes: index.html, demo.html, manifest.webmanifest, owner.webmanifest, CNAME, app icons,
 #         apps-script/Index.html, apps-script/Core.gs, apps-script/Config.gs
 # Code.gs is not generated: it reads everything shop-specific from Config.gs.
 import html, json, os, re, sys
@@ -140,6 +140,12 @@ w('apps-script/Config.gs', '/* Made by build.py from client.json. Do not edit he
 w('manifest.webmanifest', json.dumps({
     'name': title.replace(' · ', ' '), 'short_name': name[:12], 'description': 'Government forms without the queue: send documents, check and sign, pay by UPI, book a visit.',
     'start_url': './', 'scope': './', 'display': 'standalone', 'background_color': B, 'theme_color': P,
+    'icons': [{'src': 'icon-192.png', 'sizes': '192x192', 'type': 'image/png'}, {'src': 'icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
+              {'src': 'icon-maskable-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'}]}, ensure_ascii=False, indent=2) + '\n')
+# owner app (the owner page, added to the phone home screen, opens straight to the owner login)
+w('owner.webmanifest', json.dumps({
+    'id': './owner', 'name': name + ' Owner', 'short_name': name + ' Owner', 'description': 'Owner dashboard: requests, documents, chats and visits.',
+    'start_url': './#owner', 'scope': './', 'display': 'standalone', 'background_color': B, 'theme_color': P,
     'icons': [{'src': 'icon-192.png', 'sizes': '192x192', 'type': 'image/png'}, {'src': 'icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
               {'src': 'icon-maskable-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'}]}, ensure_ascii=False, indent=2) + '\n')
 if domain: w('CNAME', domain + '\n')
