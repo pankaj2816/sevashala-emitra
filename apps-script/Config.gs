@@ -3,7 +3,7 @@ const CLIENT = {
  "shop": {
   "name": "Sevashala",
   "sub": "eMitra Kendra",
-  "addr": "Shop address, City, Rajasthan",
+  "addr": "",
   "phone": "",
   "upi": "",
   "review": "",
