@@ -172,7 +172,7 @@ w('manifest.webmanifest', json.dumps({
 # owner app (the owner page, added to the phone home screen, opens straight to the owner login)
 w('owner.webmanifest', json.dumps({
     'id': './owner/', 'name': name + ' Owner', 'short_name': name + ' Owner', 'description': 'Owner dashboard: requests, documents, chats and visits.',
-    'start_url': './owner/#owner', 'scope': './owner/', 'display': 'standalone', 'background_color': B, 'theme_color': P,
+    'start_url': './owner/#owner', 'scope': './', 'display': 'standalone', 'background_color': B, 'theme_color': P,
     'icons': [{'src': 'icon-192.png', 'sizes': '192x192', 'type': 'image/png'}, {'src': 'icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
               {'src': 'icon-maskable-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'}]}, ensure_ascii=False, indent=2) + '\n')
 if domain: w('CNAME', domain + '\n')

@@ -4,7 +4,7 @@
   "short_name": "Sevashala Owner",
   "description": "Owner dashboard: requests, documents, chats and visits.",
   "start_url": "./owner/#owner",
-  "scope": "./owner/",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#fbfaf7",
   "theme_color": "#1f4e8c",
