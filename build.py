@@ -172,7 +172,7 @@ w('manifest.webmanifest', json.dumps({
 # owner app (the owner page, added to the phone home screen, opens straight to the owner login)
 w('owner.webmanifest', json.dumps({
     'id': './owner/', 'name': name + ' Owner', 'short_name': name + ' Owner', 'description': 'Owner dashboard: requests, documents, chats and visits.',
-    'start_url': './owner/#owner', 'scope': './', 'display': 'standalone', 'background_color': B, 'theme_color': P,
+    'start_url': './owner/#owner', 'scope': './owner/', 'display': 'standalone', 'background_color': B, 'theme_color': P,
     'icons': [{'src': 'icon-192.png', 'sizes': '192x192', 'type': 'image/png'}, {'src': 'icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
               {'src': 'icon-maskable-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'}]}, ensure_ascii=False, indent=2) + '\n')
 if domain: w('CNAME', domain + '\n')
@@ -197,3 +197,14 @@ except ImportError:
 
 print('Built for', title, '| domain:', domain or '(none yet)', '| live Google link:', 'yes' if api else 'no (preview only)')
 for m in warns: print('WARNING:', m)
+
+# iPhone home screen name: fixed from each manifest's short_name (else iPhone uses the page title, which can show an unread count)
+import json as _j
+for _p, _m in (('index.html', 'manifest.webmanifest'), ('owner/index.html', 'owner.webmanifest')):
+    _root = os.path.dirname(os.path.abspath(__file__)); _p = os.path.join(_root, _p); _m = os.path.join(_root, _m)
+    if os.path.exists(_p) and os.path.exists(_m):
+        _t = _j.load(open(_m, encoding='utf-8')).get('short_name', '')
+        _h = open(_p, encoding='utf-8').read()
+        if _t and 'apple-mobile-web-app-title' not in _h:
+            _h = _h.replace('<link rel="manifest"', '<meta name="apple-mobile-web-app-title" content="' + _t.replace('&', '&amp;').replace('"', '&quot;') + '">\n<link rel="manifest"', 1)
+            open(_p, 'w', encoding='utf-8').write(_h)
