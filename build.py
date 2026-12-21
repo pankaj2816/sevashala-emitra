@@ -150,6 +150,12 @@ else:
     warns.append('google.customerLink is empty, so index.html is a PREVIEW (same as demo.html). Add the link and build again to go live.')
     site = demo
 w('index.html', site)
+# owner app page (/owner/): the same site, opened on the owner login, with the owner app icon and name.
+# Phones (iPhone above all) take the app's start page from the page that was open when it was added, so the owner needs its own page.
+if api:
+    own = shell.replace('<!--SEO-->', '<meta name="robots" content="noindex">').replace('<!--PWA-->', pwa.replace('href="manifest.webmanifest"', 'href="../owner.webmanifest"').replace('href="apple-touch-icon.png"', 'href="../apple-touch-icon.png"').replace('href="icon-192.png"', 'href="../icon-192.png"')).replace('<!--MOCK-->', '<script>window.ROOT="../";window.OWNER_PAGE=1;if(!location.hash)history.replaceState(null,"","#owner");window.API_URL=' + js(api) + ';window.PUB0=' + js(pub0) + ';</script>').replace('<!--APP-->', app)
+    own = re.sub(r'<title>[^<]*</title>', '<title>' + html.escape(name) + ' Owner</title>', own, count=1)
+    w('owner/index.html', own)
 
 # Google Apps Script files
 w('apps-script/Index.html', shellq.replace('<!--SEO-->', '').replace('<!--PWA-->', '').replace('<!--MOCK-->', '').replace('<!--APP-->', app))
@@ -165,8 +171,8 @@ w('manifest.webmanifest', json.dumps({
               {'src': 'icon-maskable-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'}]}, ensure_ascii=False, indent=2) + '\n')
 # owner app (the owner page, added to the phone home screen, opens straight to the owner login)
 w('owner.webmanifest', json.dumps({
-    'id': './owner', 'name': name + ' Owner', 'short_name': name + ' Owner', 'description': 'Owner dashboard: requests, documents, chats and visits.',
-    'start_url': './#owner', 'scope': './', 'display': 'standalone', 'background_color': B, 'theme_color': P,
+    'id': './owner/', 'name': name + ' Owner', 'short_name': name + ' Owner', 'description': 'Owner dashboard: requests, documents, chats and visits.',
+    'start_url': './owner/#owner', 'scope': './', 'display': 'standalone', 'background_color': B, 'theme_color': P,
     'icons': [{'src': 'icon-192.png', 'sizes': '192x192', 'type': 'image/png'}, {'src': 'icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
               {'src': 'icon-maskable-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'}]}, ensure_ascii=False, indent=2) + '\n')
 if domain: w('CNAME', domain + '\n')
