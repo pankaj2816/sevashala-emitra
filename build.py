@@ -109,14 +109,35 @@ brand = '<script>window.BRAND=' + js({'name': name, 'sub': sub, 'logo': logo, 'i
 shell, core, mock, app = r('src/shell.html'), r('src/core.js'), r('src/mock.js'), r('src/app.js')
 shell = fill(shell).replace('<!--BRAND-->', brand)
 app = fill(app)
-shell = shell.replace('<!--QR-->', '<script>\n' + r('src/vendor/qrcode.min.js') + '\n</script>')
+# smaller pages: comments and indentation are left out of the script and styles (the code itself is unchanged)
+sys.path.insert(0, os.path.join(d, 'src')); import minify
+app = minify.js(app)
+shell = re.sub(r'(<style>)([\s\S]*?)(</style>)', lambda m: m.group(1) + '\n' + minify.css(m.group(2)) + m.group(3), shell)
+shellq = shell.replace('<!--QR-->', '<script>\n' + r('src/vendor/qrcode.min.js') + '\n</script>')   # demo and the Google owner link
+shell = shell.replace('<!--QR-->', '')   # website: loads src/vendor/qrcode.min.js only at the pay step
+# Google search and WhatsApp/Facebook link previews (website only)
+url = 'https://' + domain + '/' if domain else ''
+DESC = title + ': Aadhaar, PAN, Jan Aadhaar, certificates, scholarship and exam forms. Send documents from your phone, sign online, pay by UPI and track your request. हिंदी और English.'
+def seo(index):
+    if not index: return '<meta name="robots" content="noindex">'
+    e = html.escape
+    t = [f'<meta property="og:type" content="website">', f'<meta property="og:site_name" content="{e(title)}">', f'<meta property="og:title" content="{e(title)}">', f'<meta property="og:description" content="{e(DESC)}">', '<meta property="og:locale" content="hi_IN">', '<meta name="twitter:card" content="summary">']
+    if url: t += [f'<link rel="canonical" href="{url}">', f'<meta property="og:url" content="{url}">', f'<meta property="og:image" content="{url}icon-512.png">', '<meta property="og:image:width" content="512">', '<meta property="og:image:height" content="512">']
+    ld = {'@context': 'https://schema.org', '@type': 'LocalBusiness', 'name': title.replace(' · ', ' '), 'description': DESC}
+    if url: ld.update({'url': url, 'image': url + 'icon-512.png'})
+    if shop['addr']: ld['address'] = {'@type': 'PostalAddress', 'streetAddress': shop['addr'], 'addressCountry': 'IN'}
+    if phone: ld['telephone'] = '+91' + phone[-10:]
+    DN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+    if shop['hours']['days']: ld['openingHoursSpecification'] = [{'@type': 'OpeningHoursSpecification', 'dayOfWeek': [DN[i] for i in shop['hours']['days'] if 0 <= i < 7], 'opens': shop['hours']['open'], 'closes': shop['hours']['close']}]
+    t.append('<script type="application/ld+json" id="shopld">' + js(ld) + '</script>')
+    return '\n'.join(t)
 pwa = '<link rel="manifest" href="manifest.webmanifest">\n<link rel="apple-touch-icon" href="apple-touch-icon.png">\n<link rel="icon" type="image/png" href="icon-192.png">'
 seed = 'function seedServices() { return JSON.parse(JSON.stringify(CLIENT_SERVICES)); }'
 
 # demo.html: runs fully in the browser, starts empty (no sample customers)
 demo_cfg = ('const CLIENT_SHOP = ' + js(shop) + ', CLIENT_DEMO_PIN = ' + js(pin) + ', CLIENT_ID_PREFIX = ' + js(prefix) +
             ', CLIENT_SERVICES = ' + js(services) + ';\n' + seed)
-demo = shell.replace('<!--PWA-->', pwa).replace('<!--MOCK-->', '<script>\n' + demo_cfg + '\n' + core + '\n' + mock + '\nwindow.MOCK = makeCore(mockDb().db);\n</script>').replace('<!--APP-->', app)
+demo = shellq.replace('<!--SEO-->', seo(False)).replace('<!--PWA-->', pwa).replace('<!--MOCK-->', '<script>\n' + demo_cfg + '\n' + core + '\n' + mock + '\nwindow.MOCK = makeCore(mockDb().db);\n</script>').replace('<!--APP-->', app)
 w('demo.html', demo)
 
 # index.html: the real site on the shop's domain. Until the Google customer link is in client.json it is a copy of the demo.
@@ -124,14 +145,14 @@ if api:
     pub0 = {'shop': {k: shop[k] for k in ('name', 'sub', 'addr', 'phone', 'upi', 'hours', 'review', 'visits')},
             'services': [s for s in services if s['active']], 'updates': [], 'dates': []}
     if not gcid: warns.append('google.signInClientId is empty, so owner login on the website is OFF (the Google owner link still works). See CLIENT-SETUP.md step 3B.')
-    site = shell.replace('<!--PWA-->', pwa).replace('<!--MOCK-->', '<script>window.API_URL=' + js(api) + ';window.PUB0=' + js(pub0) + ';</script>').replace('<!--APP-->', app)
+    site = shell.replace('<!--SEO-->', seo(True)).replace('<!--PWA-->', pwa).replace('<!--MOCK-->', '<script>window.API_URL=' + js(api) + ';window.PUB0=' + js(pub0) + ';</script>').replace('<!--APP-->', app)
 else:
     warns.append('google.customerLink is empty, so index.html is a PREVIEW (same as demo.html). Add the link and build again to go live.')
     site = demo
 w('index.html', site)
 
 # Google Apps Script files
-w('apps-script/Index.html', shell.replace('<!--PWA-->', '').replace('<!--MOCK-->', '').replace('<!--APP-->', app))
+w('apps-script/Index.html', shellq.replace('<!--SEO-->', '').replace('<!--PWA-->', '').replace('<!--MOCK-->', '').replace('<!--APP-->', app))
 w('apps-script/Core.gs', core)
 w('apps-script/Config.gs', '/* Made by build.py from client.json. Do not edit here: edit client.json and build again. */\n'
   'const CLIENT = ' + json.dumps({'shop': shop, 'googleAccount': account, 'googleClientId': gcid, 'idPrefix': prefix, 'services': services}, ensure_ascii=False, indent=1) + ';\n' + seed.replace('CLIENT_SERVICES', 'CLIENT.services') + '\n')
