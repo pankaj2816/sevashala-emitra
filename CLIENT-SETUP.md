@@ -11,7 +11,7 @@ About 1 to 2 hours per shop, most of it waiting for the domain and HTTPS. You ne
 1. Open `github.com/pankaj2816/emitra-portal-template` → **Use this template** → **Create a new repository**.
 2. Name it after the shop, e.g. `sevapoint-emitra`. Choose **Public**. (Free GitHub Pages needs a public repo. Nothing secret is in it: no PIN, no passwords, no customer data. All customer data lives in the shop's Google Drive.)
 3. Clone it to your computer: `git clone https://github.com/pankaj2816/sevapoint-emitra`
-4. Once only, on your computer: `pip install pillow` (used to colour the app icons).
+4. Once only, on your computer: `pip install pillow` (used to colour the app icons), and Node.js 22 or newer. In each shop's folder run `npm ci --ignore-scripts` once (used to make the customer page smaller).
 
 ## 2. Configure `client.json`
 
@@ -135,4 +135,4 @@ Each shop gets its own subdomain and its own repo. Later, if the shop buys its o
 
 - **Change of fees, services, UPI, hours:** the owner does it in the dashboard. No code change.
 - **Change of name, colours or domain:** edit `client.json`, `python build.py`, push. If the name changed, also paste the new `apps-script/Config.gs` and `Index.html` and deploy a new version.
-- **New features from the template:** copy `src/`, `build.py` and `apps-script/Code.gs` from the template into the shop's repo (keep their `client.json`), build, push, then paste the 4 `apps-script` files into their Apps Script project and deploy a new version of both links.
+- **New features from the template:** copy `src/`, `fonts/`, `tests/`, `sw.js`, `package.json`, `package-lock.json`, `build.py` and `apps-script/Code.gs` from the template into the shop's repo (keep their `client.json`), build, run `node --test tests/portal.test.mjs`, then paste the 4 `apps-script` files into their Apps Script project and deploy a new version of both links (Customers stays **Anyone**, Owner stays **Only myself**), then push the website.

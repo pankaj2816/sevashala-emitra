@@ -1,10 +1,11 @@
 # Builds one shop's website from client.json.
+# Once on a new computer: npm ci --ignore-scripts (needs Node.js; makes the customer page smaller)
 #   python build.py                 (uses client.json)
 #   python build.py clients/abc.json (uses another config file)
-# Writes: index.html, demo.html, manifest.webmanifest, owner.webmanifest, CNAME, app icons,
+# Writes: index.html, owner/index.html, demo.html, catalogue-*.json, src/features/<version>/, manifest.webmanifest, owner.webmanifest, CNAME, app icons,
 #         apps-script/Index.html, apps-script/Core.gs, apps-script/Config.gs
 # Code.gs is not generated: it reads everything shop-specific from Config.gs.
-import html, json, os, re, sys
+import hashlib, html, json, os, re, subprocess, sys
 
 d = os.path.dirname(os.path.abspath(__file__))
 r = lambda p: open(os.path.join(d, p), encoding='utf-8').read()
@@ -104,24 +105,36 @@ shop = {'name': name, 'sub': sub, 'addr': str(S.get('address', '')).strip(), 'ph
                   'days': H.get('days', [1, 2, 3, 4, 5, 6]), 'msg': ''},
         'visits': {'on': bool(V.get('on')), 'slot': V.get('minutesPerVisit', 30), 'per': V.get('peoplePerSlot', 2), 'ahead': V.get('daysAhead', 7)}}
 js = lambda o: json.dumps(o, ensure_ascii=False).replace('</', '<\\/')
-brand = '<script>window.BRAND=' + js({'name': name, 'sub': sub, 'logo': logo, 'idPrefix': prefix, 'gcid': gcid, 'gacct': account if gcid else ''}) + ';</script>'
+B0 = {'name': name, 'sub': sub, 'logo': logo, 'idPrefix': prefix}
+tag = lambda o: '<script>window.BRAND=' + js(o) + ';</script>'
+brand, public_brand = tag({**B0, 'gcid': gcid, 'gacct': account if gcid else ''}), tag(B0)   # the public page does not carry the owner account
 
-shell, core, mock, app = r('src/shell.html'), r('src/core.js'), r('src/mock.js'), r('src/app.js')
-shell = fill(shell).replace('<!--BRAND-->', brand)
-app = fill(app)
+sys.path.insert(0, os.path.join(d, 'src')); import minify, pages
+raw = r
+r = lambda p: fill(raw(p)) if p == 'src/shell.html' else raw(p)   # feature styles are taken from the coloured shell
+shell, core, mock, app = r('src/shell.html'), r('src/core.js'), r('src/mock.js'), fill(r('src/app.js'))
 # smaller pages: comments and indentation are left out of the script and styles (the code itself is unchanged)
-sys.path.insert(0, os.path.join(d, 'src')); import minify
-app = minify.js(app)
-shell = re.sub(r'(<style>)([\s\S]*?)(</style>)', lambda m: m.group(1) + '\n' + minify.css(m.group(2)) + m.group(3), shell)
+styles = lambda s: re.sub(r'(<style>)([\s\S]*?)(</style>)', lambda m: m.group(1) + '\n' + minify.css(m.group(2)) + m.group(3), s)
+# The customer page leaves out the owner dashboard and loads forms, tracking, chat and the rest only when they are opened.
+try:
+    customer_app = subprocess.run(['node', os.path.join(d, 'src', 'compact.cjs')], input=pages.views(r, pages.customer(app)), text=True, encoding='utf-8', stdout=subprocess.PIPE, check=True).stdout
+except (OSError, subprocess.CalledProcessError):
+    sys.exit('Could not make the customer page. Install Node.js and run once: npm ci --ignore-scripts   then build again.')
+owner_app = minify.js(pages.views(r, app))
+embedded_app = minify.js(pages.views(r, app, embedded=True))
+public_shell = styles(pages.customer_shell(shell)).replace('<!--QR-->', '').replace('<!--BRAND-->', public_brand)
+shell = styles(shell).replace('<!--BRAND-->', brand)
 shellq = shell.replace('<!--QR-->', '<script>\n' + r('src/vendor/qrcode.min.js') + '\n</script>')   # demo and the Google owner link
-shell = shell.replace('<!--QR-->', '')   # website: loads src/vendor/qrcode.min.js only at the pay step
+# website: loads src/vendor/qrcode.min.js only at the pay step. Reserve the viewport so the footer does not jump on startup.
+tall = lambda s: s.replace('min-height:70vh" aria-busy="true"', 'min-height:100vh" aria-busy="true"')
+shell, public_shell = tall(shell.replace('<!--QR-->', '')), tall(public_shell)
 # Google search and WhatsApp/Facebook link previews (website only)
 url = 'https://' + domain + '/' if domain else ''
 DESC = title + ': Aadhaar, PAN, Jan Aadhaar, certificates, scholarship and exam forms. Send documents from your phone, sign online, pay by UPI and track your request. हिंदी और English.'
 def seo(index):
     if not index: return '<meta name="robots" content="noindex">'
     e = html.escape
-    t = [f'<meta property="og:type" content="website">', f'<meta property="og:site_name" content="{e(title)}">', f'<meta property="og:title" content="{e(title)}">', f'<meta property="og:description" content="{e(DESC)}">', '<meta property="og:locale" content="hi_IN">', '<meta name="twitter:card" content="summary">']
+    t = [f'<meta name="description" content="{e(DESC)}">', f'<meta property="og:type" content="website">', f'<meta property="og:site_name" content="{e(title)}">', f'<meta property="og:title" content="{e(title)}">', f'<meta property="og:description" content="{e(DESC)}">', '<meta property="og:locale" content="hi_IN">', '<meta name="twitter:card" content="summary">']
     if url: t += [f'<link rel="canonical" href="{url}">', f'<meta property="og:url" content="{url}">', f'<meta property="og:image" content="{url}icon-512.png">', '<meta property="og:image:width" content="512">', '<meta property="og:image:height" content="512">']
     ld = {'@context': 'https://schema.org', '@type': 'LocalBusiness', 'name': title.replace(' · ', ' '), 'description': DESC}
     if url: ld.update({'url': url, 'image': url + 'icon-512.png'})
@@ -131,21 +144,32 @@ def seo(index):
     if shop['hours']['days']: ld['openingHoursSpecification'] = [{'@type': 'OpeningHoursSpecification', 'dayOfWeek': [DN[i] for i in shop['hours']['days'] if 0 <= i < 7], 'opens': shop['hours']['open'], 'closes': shop['hours']['close']}]
     t.append('<script type="application/ld+json" id="shopld">' + js(ld) + '</script>')
     return '\n'.join(t)
-pwa = '<link rel="manifest" href="manifest.webmanifest">\n<link rel="apple-touch-icon" href="apple-touch-icon.png">\n<link rel="icon" type="image/png" href="icon-192.png">'
+pwa = '<link rel="manifest" href="manifest.webmanifest">\n<link rel="apple-touch-icon" href="apple-touch-icon.png">\n<link rel="icon" type="image/png" sizes="96x96" href="favicon.png">'
 seed = 'function seedServices() { return JSON.parse(JSON.stringify(CLIENT_SERVICES)); }'
 
 # demo.html: runs fully in the browser, starts empty (no sample customers)
 demo_cfg = ('const CLIENT_SHOP = ' + js(shop) + ', CLIENT_DEMO_PIN = ' + js(pin) + ', CLIENT_ID_PREFIX = ' + js(prefix) +
             ', CLIENT_SERVICES = ' + js(services) + ';\n' + seed)
-demo = shellq.replace('<!--SEO-->', seo(False)).replace('<!--PWA-->', pwa).replace('<!--MOCK-->', '<script>\n' + demo_cfg + '\n' + core + '\n' + mock + '\nwindow.MOCK = makeCore(mockDb().db);\n</script>').replace('<!--APP-->', app)
+demo = pages.fonts(shellq, './').replace('<!--SEO-->', seo(False)).replace('<!--PWA-->', pwa).replace('<!--MOCK-->', '<script>\n' + demo_cfg + '\n' + core + '\n' + mock + '\nwindow.MOCK = makeCore(mockDb().db);\n</script>').replace('<!--APP-->', embedded_app)
 w('demo.html', demo)
 
 # index.html: the real site on the shop's domain. Until the Google customer link is in client.json it is a copy of the demo.
 if api:
     pub0 = {'shop': {k: shop[k] for k in ('name', 'sub', 'addr', 'phone', 'upi', 'hours', 'review', 'visits')},
             'services': [s for s in services if s['active']], 'updates': [], 'dates': []}
+    # A saved copy of the live shop details and services (the getPublic reply). An exact match lets Google answer "unchanged" instead of sending it all again.
+    if os.path.exists(os.path.join(d, 'src/pub-snapshot.json')):
+        snap = json.loads(r('src/pub-snapshot.json'))
+        if snap['shop']['name'] == name: pub0 = snap
+        else: warns.append('src/pub-snapshot.json belongs to another shop, so it was not used. Delete it.')
+    compact = json.dumps(pub0, ensure_ascii=False, separators=(',', ':'))
+    version = hashlib.sha256(compact.encode()).hexdigest()
+    catalogue = 'catalogue-' + version[:12] + '.json'
+    w(catalogue, compact)   # keep older catalogue files: tabs that are still open may use them
+    live = '<script>%swindow.API_URL=' + js(api) + ';window.PUB_VERSION=' + js(version) + ';window.PUB0=' + compact.replace('</', '<\\/').replace('%', '%%') + ';</script>'
     if not gcid: warns.append('google.signInClientId is empty, so owner login on the website is OFF (the Google owner link still works). See CLIENT-SETUP.md step 3B.')
-    site = shell.replace('<!--SEO-->', seo(True)).replace('<!--PWA-->', pwa).replace('<!--MOCK-->', '<script>window.API_URL=' + js(api) + ';window.PUB0=' + js(pub0) + ';</script>').replace('<!--APP-->', app)
+    site = public_shell.replace('<!--PWA-->', '<link rel="alternate" type="application/json" href="./' + catalogue + '"><!--PWA-->')
+    site = pages.landing(pages.fonts(site, './', localized=True), app).replace('<!--SEO-->', seo(True)).replace('<!--PWA-->', pwa).replace('<!--MOCK-->', live % '').replace('<!--APP-->', customer_app)
 else:
     warns.append('google.customerLink is empty, so index.html is a PREVIEW (same as demo.html). Add the link and build again to go live.')
     site = demo
@@ -153,12 +177,13 @@ w('index.html', site)
 # owner app page (/owner/): the same site, opened on the owner login, with the owner app icon and name.
 # Phones (iPhone above all) take the app's start page from the page that was open when it was added, so the owner needs its own page.
 if api:
-    own = shell.replace('<!--SEO-->', '<meta name="robots" content="noindex">').replace('<!--PWA-->', pwa.replace('href="manifest.webmanifest"', 'href="../owner.webmanifest"').replace('href="apple-touch-icon.png"', 'href="../apple-touch-icon.png"').replace('href="icon-192.png"', 'href="../icon-192.png"')).replace('<!--MOCK-->', '<script>window.ROOT="../";window.OWNER_PAGE=1;if(!location.hash)history.replaceState(null,"","#owner");window.API_URL=' + js(api) + ';window.PUB0=' + js(pub0) + ';</script>').replace('<!--APP-->', app)
+    own_pwa = pwa.replace('href="manifest.webmanifest"', 'href="../owner.webmanifest"').replace('href="apple-touch-icon.png"', 'href="../owner-apple-touch-icon.png"').replace('href="favicon.png"', 'href="../owner-favicon.png"')
+    own = pages.fonts(shell, '../', localized=True).replace('<!--SEO-->', '<meta name="robots" content="noindex">').replace('<!--PWA-->', own_pwa).replace('<!--MOCK-->', live % 'window.ROOT="../";window.OWNER_PAGE=1;if(!location.hash)history.replaceState(null,"","#owner");').replace('<!--APP-->', owner_app)
     own = re.sub(r'<title>[^<]*</title>', '<title>' + html.escape(name) + ' Owner</title>', own, count=1)
     w('owner/index.html', own)
 
 # Google Apps Script files
-w('apps-script/Index.html', shellq.replace('<!--SEO-->', '').replace('<!--PWA-->', '').replace('<!--MOCK-->', '').replace('<!--APP-->', app))
+w('apps-script/Index.html', pages.fonts(shellq, url or './').replace('<!--SEO-->', '').replace('<!--PWA-->', '').replace('<!--MOCK-->', '').replace('<!--APP-->', embedded_app))
 w('apps-script/Core.gs', core)
 w('apps-script/Config.gs', '/* Made by build.py from client.json. Do not edit here: edit client.json and build again. */\n'
   'const CLIENT = ' + json.dumps({'shop': shop, 'googleAccount': account, 'googleClientId': gcid, 'idPrefix': prefix, 'services': services}, ensure_ascii=False, indent=1) + ';\n' + seed.replace('CLIENT_SERVICES', 'CLIENT.services') + '\n')
@@ -173,25 +198,36 @@ w('manifest.webmanifest', json.dumps({
 w('owner.webmanifest', json.dumps({
     'id': './owner/', 'name': name + ' Owner', 'short_name': name + ' Owner', 'description': 'Owner dashboard: requests, documents, chats and visits.',
     'start_url': './owner/#owner', 'scope': './', 'display': 'standalone', 'background_color': B, 'theme_color': P,
-    'icons': [{'src': 'icon-192.png', 'sizes': '192x192', 'type': 'image/png'}, {'src': 'icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
-              {'src': 'icon-maskable-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'}]}, ensure_ascii=False, indent=2) + '\n')
+    'icons': [{'src': 'owner-icon-192.png', 'sizes': '192x192', 'type': 'image/png'}, {'src': 'owner-icon-512.png', 'sizes': '512x512', 'type': 'image/png'},
+              {'src': 'owner-icon-maskable-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'}]}, ensure_ascii=False, indent=2) + '\n')
 if domain: w('CNAME', domain + '\n')
 elif os.path.exists(os.path.join(d, 'CNAME')): os.remove(os.path.join(d, 'CNAME'))
 
 # app icons in the shop's colours (needs Pillow: pip install pillow)
 try:
     from PIL import Image, ImageDraw
-    def icon(size, pad, path):
-        k = 4; N = size * k; im = Image.new('RGB', (N, N), P); g = ImageDraw.Draw(im)
+    # the owner app has the same picture on the accent colour, so both apps can be told apart on one phone
+    def icon(size, pad, path, owner=False):
+        bg, top = (A, P) if owner else (P, A)
+        k = 4; N = size * k; im = Image.new('RGB', (N, N), bg); g = ImageDraw.Draw(im)
         u = N * (1 - 2 * pad) / 512; ox = oy = N * pad
         X = lambda v: ox + v * u
         g.rounded_rectangle([X(140), X(102), X(372), X(410)], radius=22 * u, fill='#ffffff')
-        g.rounded_rectangle([X(140), X(102), X(372), X(164)], radius=22 * u, fill=A); g.rectangle([X(140), X(140), X(372), X(164)], fill=A)
+        g.rounded_rectangle([X(140), X(102), X(372), X(164)], radius=22 * u, fill=top); g.rectangle([X(140), X(140), X(372), X(164)], fill=top)
         for y, x2 in ((208, 290), (244, 316), (282, 264)): g.rounded_rectangle([X(170), X(y - 8), X(x2), X(y + 8)], radius=8 * u, fill=TOK['TINT'])
         g.ellipse([X(270), X(308), X(352), X(390)], fill=P)
         g.line([(X(290), X(348)), (X(306), X(364)), (X(334), X(332))], fill='#ffffff', width=round(14 * u), joint='curve')
         im.resize((size, size), Image.LANCZOS).save(os.path.join(d, path), optimize=True)
-    icon(192, 0, 'icon-192.png'); icon(512, 0, 'icon-512.png'); icon(512, .1, 'icon-maskable-512.png'); icon(180, 0, 'apple-touch-icon.png')
+    for pre in ('', 'owner-'):
+        o = bool(pre)
+        icon(192, 0, pre + 'icon-192.png', o); icon(512, 0, pre + 'icon-512.png', o); icon(512, .1, pre + 'icon-maskable-512.png', o); icon(180, 0, pre + 'apple-touch-icon.png', o); icon(96, 0, pre + 'favicon.png', o)
+    # small one-colour picture Android shows in the status bar: only its shape is used
+    im = Image.new('L', (384, 384), 0); g = ImageDraw.Draw(im)
+    g.rounded_rectangle([84, 36, 300, 348], radius=24, fill=255)
+    for y, x2 in ((108, 222), (160, 250)): g.rounded_rectangle([122, y - 10, x2, y + 10], radius=10, fill=0)
+    g.line([(140, 256), (178, 294), (248, 214)], fill=0, width=30, joint='curve')
+    im = im.resize((96, 96), Image.LANCZOS); b = Image.new('RGBA', (96, 96), (255, 255, 255, 0)); b.putalpha(im)
+    os.makedirs(os.path.join(d, 'brand'), exist_ok=True); b.save(os.path.join(d, 'brand/badge.png'), optimize=True)
 except ImportError:
     warns.append('Pillow is not installed, so the app icons were NOT recoloured. Run: pip install pillow   then build again.')
 

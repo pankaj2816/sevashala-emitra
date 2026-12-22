@@ -7,6 +7,21 @@ function makeCore(db) {
   const MAX_REQ_BYTES = 30e6, MAX_REQ_PER_MOBILE = 5, MAX_REQ_PER_HOUR = 30;   // new requests: total upload size, and per hour
   const T = (s, n) => String(s == null ? '' : s).trim().slice(0, n || 300);
   const E = m => { throw new Error(m); };
+  const feeValue = value => {
+    const raw = String(value).trim();
+    if (!/^(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d{1,2})?$/.test(raw) ||
+        !['string','number'].includes(typeof value)) E('FEE');
+    const amount = Number(raw.replace(/,/g, ''));
+    if (!Number.isFinite(amount) || amount >= 1e13) E('FEE');
+    return amount;
+  };
+  const uniqueId = (prefix, exists) => {
+    for (let i = 0; i < 8; i++) {
+      const id = prefix + db.hash(db.rand() + ':' + db.now()).slice(0, 16).toUpperCase();
+      if (!exists(id)) return id;
+    }
+    E('BUSY');
+  };
   const tx = fn => (db.tx ? db.tx(fn) : fn());   // short write lock; file uploads happen outside it
   let C = null;                                   // config, read once per call
   const cfg = () => C || (C = db.cfg());
@@ -23,31 +38,94 @@ function makeCore(db) {
     const k = 'look:' + id + ':' + T(mobile, 10).replace(/\D/g, '');
     if ((db.tries ? db.tries(k) : 0) >= MAX_LOOKUP_FAILS) E('TRIES');
     const r = db.get(id);
-    if (!r || r.mobile !== T(mobile, 10) || (r.key && r.key !== T(key, 10))) { if (db.bump) db.bump(k); E('NOTFOUND'); }
+    if (!r || r.cleanup || r.mobile !== T(mobile, 10) || (r.key && r.key !== T(key, 10))) { if (db.bump) db.bump(k); E('NOTFOUND'); }
     return r;
   };
   const mark = (r, s, by) => { r.status = s; r.log.push({ t: db.now(), s, by }); if (s === 'done') r.doneAt = db.now(); };
   const code = r => {
-    const h = db.hash(JSON.stringify([r.id, r.svc, r.name, r.mobile, r.form, r.fee, r.preview ? r.preview.name : '', r.sign ? r.sign.name : '', r.sign ? r.sign.at : '', r.sign ? r.sign.img : ''])).slice(0, 12).toUpperCase();
+    const h = db.hash(JSON.stringify([r.id, r.svc, r.name, r.mobile, r.form, r.fee, r.preview ? r.preview.name : '', r.sign ? r.sign.name : '', r.sign ? r.sign.at : '', r.sign ? r.sign.img : '', ...(r.sign && r.sign.revision != null ? [r.sign.revision, r.preview && r.preview.id] : [])])).slice(0, 12).toUpperCase();
     return h.slice(0, 4) + '-' + h.slice(4, 8) + '-' + h.slice(8, 12);
   };
   // Only photos (JPEG, PNG) and PDF are accepted
   const OKTYPE = /^data:(image\/jpeg|image\/png|application\/pdf);base64,[A-Za-z0-9+/=]+$/;
-  const checkFiles = list => (list || []).slice(0, 12).map(d => {
+  const documentList = list => {
+    if (list == null) return [];
+    if (!Array.isArray(list) || list.length > 20) E('DOCS');
+    return list;
+  };
+  const checkFiles = list => documentList(list).map(d => {
     if (!d || !OKTYPE.test(d.data || '')) E('FILE');
     if (d.data.length > 7e6) E('BIG');   // about 5 MB per file (photos are made smaller in the browser first)
     return d;
   });
-  const saveFiles = (rid, list) => checkFiles(list).map(d => {
-    const type = d.data.slice(5, d.data.indexOf(';')), name = T(d.name, 120).replace(/[\\/:*?"<>|]/g, '_') || 'file';
-    return { label: T(d.label, 120), name, type, id: db.saveFile(rid, name, type, d.data) };
+  const saveFiles = (rid, list) => {
+    const saved = [];
+    try {
+      for (const d of checkFiles(list)) {
+        const type = d.data.slice(5, d.data.indexOf(';')), name = T(d.name, 120).replace(/[\\/:*?"<>|]/g, '_') || 'file';
+        saved.push({ label: T(d.label, 120), name, type, bytes: Math.floor((d.data.length - d.data.indexOf(',') - 1) * 3 / 4), id: db.saveFile(rid, name, type, d.data) });
+      }
+      return saved;
+    } catch (e) { drop(saved); throw e; }
+  };
+  const drop = list => list.forEach(f => {
+    if (f && f.id && db.dropFile) try { db.dropFile(f.id); } catch (e) { console.warn('File cleanup failed'); }
   });
-  const drop = list => (list || []).forEach(f => { if (f && f.id && db.dropFile) db.dropFile(f.id); });
+  // A failed flush can follow a successful write. Preserve any files still referenced.
+  const discardUncommitted = (id, files) => {
+    try {
+      const r = db.get(id);
+      const refs = r ? [...r.docs, ...(r.voided || []).map(v => ({ id: v.img })), r.preview, r.draft && r.draft.preview, r.receipt, r.pay && r.pay.proof, { id: r.sign && r.sign.img }] : [];
+      drop(files.filter(f => !refs.some(x => x && x.id === f.id)));
+    } catch (e) { console.warn('Could not verify file references'); }
+  };
+  // Only signatures created by a failed operation can enter this queue.
+  // A lost acknowledgement can leave a perfectly valid signed row.
+  const checkApproval = (id, file, confirmed = []) => {
+    const r = db.get(id);
+    if (!r || ![r.sign, ...(r.voided || [])].some(s => s && s.img === file)) db.dropFile(file, confirmed.includes(file));
+  };
+  const retryApprovals = (only, confirmed = []) => {
+    if (!db.pendingApprovals) return;
+    for (const {id, file} of db.pendingApprovals()) {
+      if (only && only !== id) continue;
+      try {
+        tx(() => checkApproval(id, file, confirmed));
+        db.clearApproval(file);
+      } catch (e) {
+        au('Signature cleanup pending ' + id);
+        if (only) throw e;
+      }
+    }
+  };
   // read-modify-write one request under the lock
-  const mut = (id, fn) => tx(() => { const r = db.get(id) || E('NOTFOUND'); const out = fn(r); db.put(r); return out; });
+  const revision = r => r.rev || 0;
+  const check = (r, rev) => { if (rev !== revision(r) || r.cleanup) E('STATE'); };
+  const bump = r => { r.rev = revision(r) + 1; };
+  const mut = (id, rev, fn, privateEdit = false) => tx(() => {
+    const r = db.get(id) || E('NOTFOUND');
+    check(r, rev);
+    const contentRev = r.contentRev == null ? revision(r) : r.contentRev;
+    const oldStatus = r.status;
+    const out = fn(r);
+    bump(r);
+    // A private save must not invalidate correction uploads. Withdrawing
+    // a live preview still requires fresh review and consent.
+    if (privateEdit && oldStatus === r.status) r.contentRev = contentRev;
+    else delete r.contentRev;
+    r.updated = db.now(); delete r.reviewChoice; db.put(r);
+    return out;
+  });
+  // A confirmed amount belongs to the payment, even when the quote changes later.
+  // Older rows can lack the original amount. A reopen makes the current quote unreliable.
+  const unknownAmount = r => !!(r.pay && r.pay.amount == null && (r.voided || []).length && !['submitted', 'done'].includes(r.status));
+  const amount = r => r.pay && r.pay.ok && !unknownAmount(r) ? (r.pay.amount == null ? r.fee : r.pay.amount) : 0;
+  const payments = r => r.pay && r.pay.ok && !unknownAmount(r) ? r.pay.entries || [{ at: r.pay.at, amount: amount(r) }] : [];
+  const settled = r => !!(r.pay && r.pay.ok && !unknownAmount(r) && amount(r) === r.fee);
+  const schema = s => JSON.stringify([s.en, s.fee, s.docs.map(d => [d.en, d.hi || '', !!d.opt])]);
   const svcOf = id => cfg().services.find(x => x.id === id);
   const svcName = r => { const s = svcOf(r.svc); return s ? { en: s.en, hi: s.hi } : r.svcN || { en: 'Service (removed)', hi: 'सेवा (हटाई गई)' }; };
-  const svcDocs = r => { const s = svcOf(r.svc); return s ? s.docs : (r.docs || []).map(d => ({ en: d.label, hi: '', opt: false })); };
+  const svcDocs = r => { if (r.requirements) return r.requirements; const s = svcOf(r.svc); return s ? s.docs : (r.docs || []).map(d => ({ en: d.label, hi: '', opt: false })); };
   /* Shop hours (Indian time). When "on", the chat tells visitors when the shop is closed and when it opens again. */
   const hoursOf = h => {
     h = h || {}; const tm = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : '';
@@ -69,22 +147,54 @@ function makeCore(db) {
     'नमस्ते! संदेश के लिए धन्यवाद। जल्दी ही जवाब दिया जाएगा।',
     'कृपया इस वेबसाइट पर अपनी सेवा चुनें और दस्तावेज़ अपलोड करें। फॉर्म तैयार करके आपको जाँचने और साइन करने के लिए भेजा जाएगा।'];
   const quickOf = c => Array.isArray(c.quick) ? c.quick : QUICK0;
+  // Earlier builds changed "new" to "review" just for saving a private draft.
+  // Treat those drafts as pending without rewriting the stored history.
+  const visibleStatus = r => {
+    if (r.status !== 'review' || r.receivedAt || !r.draft) return r.status;
+    for (let i = (r.log || []).length - 1; i >= 0; i--) {
+      const event = r.log[i];
+      if (event.s === 'new') return 'new';
+      if (event.receipt || event.s === 'preview' || event.s === 'correction') return 'review';
+    }
+    return r.status;
+  };
+  // Only expose milestone times, never the owner's private log or payment notes.
+  const progressTimes = r => {
+    const dates = { sent: r.created };
+    for (const event of r.log || []) {
+      if (event.by === 'auto-delete') continue;
+      if (event.s === 'new') dates.sent = event.t;
+      // A payment rejection also moves back to signed, without a new signature.
+      if (event.s === 'signed' && event.by !== 'customer') continue;
+      if (['preview','signed','submitted','done'].includes(event.s)) dates[event.s] = event.t;
+      if (event.s === 'paid' && event.by === 'owner') dates.paid = event.t;
+    }
+    if (r.receivedAt) dates.received = r.receivedAt;
+    return dates;
+  };
   const forCustomer = r => ({
-    id: r.id, key: r.key || '', svc: r.svc, svcName: svcName(r), svcDocs: svcDocs(r), name: r.name, mobile: r.mobile, status: r.status, created: r.created, fee: r.fee,
-    form: r.form, msg: r.msg, appNo: r.appNo, purged: !!r.purged,
+    paymentUpi: r.status === 'signed' ? (db.paymentUpi ? db.paymentUpi() : pubShop().upi) : '', rev: revision(r), contentRev: r.contentRev == null ? revision(r) : r.contentRev, id: r.id, key: r.key || '', svc: r.svc, svcName: svcName(r), svcDocs: svcDocs(r), name: r.name, mobile: r.mobile, status: visibleStatus(r), created: r.created, fee: r.fee,
+    progress: progressTimes(r), form: r.form, msg: r.msg, appNo: r.appNo, purged: !!r.purged,
     docs: r.docs.map(d => ({ label: d.label, name: d.name })),
     preview: r.preview ? { name: r.preview.name } : null, receipt: r.receipt ? { name: r.receipt.name } : null,
     sign: r.sign ? { name: r.sign.name, at: r.sign.at } : null,
-    sigImg: r.sign && r.sign.img ? (db.readSmall || db.readFile)(r.sign.img).data : '',
-    ack: r.ack, ackOk: !!r.ack && (r.purged ? !!r.ackOkAtPurge : code(r) === r.ack.code), pay: r.pay ? { utr: r.pay.utr, at: r.pay.at, mode: r.pay.mode, ok: r.pay.ok, proof: r.pay.proof ? { name: r.pay.proof.name } : null } : null, payBad: r.payBad || null,
+    sigImg: !r.cleanup && r.sign && r.sign.img ? (db.readSmall || db.readFile)(r.sign.img).data : '',
+    ack: r.ack, ackOk: !!r.ack && (r.purged ? !!r.ackOkAtPurge : code(r) === r.ack.code), pay: r.pay ? { utr: r.pay.utr, at: r.pay.at, mode: r.pay.mode, ok: settled(r), received: amount(r), unknown: unknownAmount(r), adjustment: !!r.pay.ok && !unknownAmount(r) && !settled(r), proof: r.pay.proof ? { name: r.pay.proof.name } : null } : null, payBad: r.payBad || null,
     voided: (r.voided || []).map(v => ({ code: v.code, name: v.name, at: v.at, why: v.why }))
   });
-  const forOwner = r => Object.assign(forCustomer(r), {
+  const reviewInfo = r => ({
+    rev: revision(r), cleanup: r.cleanup || '', activity: r.updated || Math.max(r.created, ...(r.log || []).map(item => item.t || 0)),
+    keep: r.reviewChoice === 'keep', archived: r.reviewChoice === 'archive'
+  });
+  const ownerPreview = f => f ? Object.assign({ url: db.fileUrl(f.id) }, f) : null;
+  const forOwner = r => Object.assign(forCustomer(r), reviewInfo(r), {
+    cleanupFile: r.cleanup ? r.cleanupFile || '' : '',
+    ...(r.draft || {}), draftSaved: !!r.draft,
     note: r.note, log: r.log, consent: r.consent,
-    docs: r.docs.map(d => ({ label: d.label, name: d.name, type: d.type, id: d.id, url: db.fileUrl(d.id) })),
-    preview: r.preview ? Object.assign({ url: db.fileUrl(r.preview.id) }, r.preview) : null,
+    docs: r.docs.map(d => ({ label: d.label, name: d.name, type: d.type, bytes: d.bytes || 0, id: d.id, url: db.fileUrl(d.id) })),
+    preview: ownerPreview(r.draft && r.draft.preview || r.preview),
     receipt: r.receipt ? Object.assign({ url: db.fileUrl(r.receipt.id) }, r.receipt) : null,
-    pay: r.pay ? Object.assign({}, r.pay, { proof: r.pay.proof && r.pay.proof.id ? Object.assign({ url: db.fileUrl(r.pay.proof.id) }, r.pay.proof) : null }) : null
+    pay: r.pay ? Object.assign({}, r.pay, { ok: settled(r), received: amount(r), entries: payments(r), unknown: unknownAmount(r), adjustment: !!r.pay.ok && !unknownAmount(r) && !settled(r), proof: r.pay.proof && r.pay.proof.id ? Object.assign({ url: db.fileUrl(r.pay.proof.id) }, r.pay.proof) : null }) : null
   });
   /* Chat: any visitor can start a private chat with the owner. The visitor's browser keeps the chat ID and a long secret key;
      only that browser and the owner can read the chat. Chats are deleted 30 days after the last message. */
@@ -98,14 +208,14 @@ function makeCore(db) {
     if (db.bump) db.bump(k); E('CHAT');
     return c;
   };
-  const forVisitor = c => ({ id: c.id, name: c.name, msgs: c.msgs.map(m => ({ t: m.t, by: m.by, text: m.text })), unread: c.unreadV || 0 });
+  const forVisitor = c => ({ cursor: c.ownerSeq || 0, id: c.id, name: c.name, msgs: c.msgs.map(m => ({ t: m.t, by: m.by, text: m.text })), unread: c.unreadV || 0 });
   const chatSum = c => { const m = c.msgs[c.msgs.length - 1] || {}; return { id: c.id, name: c.name, mobile: c.mobile, created: c.created, last: c.last, lastText: T(m.text, 80), lastBy: m.by || '', unread: c.unreadO || 0, count: c.msgs.length }; };
   const chatMut = (id, fn) => tx(() => { const c = db.chatGet(id) || E('CHAT'); const out = fn(c); db.chatPut(c); return out; });
   const addMsg = (c, by, text) => {
     c.msgs.push({ t: db.now(), by, text });
     if (c.msgs.length > CHAT_MAX_MSGS) c.msgs = c.msgs.slice(-CHAT_MAX_MSGS);
     c.last = db.now();
-    if (by === 'v') c.unreadO = (c.unreadO || 0) + 1; else c.unreadV = (c.unreadV || 0) + 1;
+    if (by === 'v') c.unreadO = (c.unreadO || 0) + 1; else { c.unreadV = (c.unreadV || 0) + 1; c.ownerSeq = (c.ownerSeq || 0) + 1; }
   };
   const chatText = t => { t = T(t, CHAT_TEXT); return t || E('MSG'); };
   /* Email alert to the shop's Google account for a new chat message: at most one email per chat every 30 minutes,
@@ -113,17 +223,21 @@ function makeCore(db) {
   const MAIL_GAP = 30 * 60e3;
   const one = v => String(v || '').replace(/[\r\n\t]+/g, ' ').trim();
   const mailOwner = (subject, body, fileId) => {
-    if (!db.notify || cfg().shop.chatEmail === false) return;
-    if ((db.tries ? db.tries('chatmail') : 0) >= 20) return;
-    try { db.notify(subject, body, fileId); if (db.bump) db.bump('chatmail'); } catch (e) {}
+    try {
+      if (!db.notify || cfg().shop.chatEmail === false) return;
+      if ((db.tries ? db.tries('chatmail') : 0) >= 20) return;
+      db.notify(subject, body, fileId); if (db.bump) db.bump('chatmail');
+    } catch (e) { console.warn('Notification failed'); }
   };
   /* Phone alert on the owner's phone (owner app closed too), when the owner turned it on. At most 60 an hour. */
   // what a request is for, for alerts: "MC-1007 · Electricity or water bill payment"
   const reqLine = r => r.id + ' · ' + one(svcName(r).en).slice(0, 50);
   const pushOwner = (title, body, tag) => {
-    if (!db.push || !db.push.count()) return;
-    if ((db.tries ? db.tries('pushn') : 0) >= 60) return;
-    try { db.push.send(title, body, tag); if (db.bump) db.bump('pushn'); } catch (e) {}
+    try {
+      if (!db.push || !db.push.count()) return;
+      if ((db.tries ? db.tries('pushn') : 0) >= 60) return;
+      db.push.send(title, body, tag); if (db.bump) db.bump('pushn');
+    } catch (e) { console.warn('Notification failed'); }
   };
   const chatMail = (c, text, first) => mailOwner((first ? 'New chat from ' : 'New chat message from ') + one(c.name).slice(0, 60),
     'New message on your eMitra website chat.\n\nFrom: ' + one(c.name) + '\nMobile: ' + (c.mobile || 'not given') + '\nMessage:\n' + text +
@@ -143,10 +257,10 @@ function makeCore(db) {
 
   /* Visit booking: customers pick a time to come to the shop, inside the shop hours.
      The visitor's browser keeps the booking ID and a secret key, so only they (and the owner) can see or cancel it. */
-  const visitOf = (id, key) => {
+  const visitOf = (id, key, rows) => {
     id = T(id, 20).toUpperCase(); const k = 'visit:' + id;
     // the booking key is a long random secret, so the right key always works; only wrong tries are limited
-    const v = db.visitGet(id);
+    const v = rows ? rows.get(id) : db.visitGet(id);
     if (v && key && v.key === T(key, 64)) return v;
     if ((db.tries ? db.tries(k) : 0) >= MAX_LOOKUP_FAILS) E('TRIES');
     if (db.bump) db.bump(k); E('VISIT');
@@ -179,43 +293,110 @@ function makeCore(db) {
     if (db.sumPut) db.sumPut(v, out);
     return out;
   };
-  const listSum0 = () => db.all().map(r => ({ id: r.id, name: r.name, mobile: r.mobile, svc: r.svc, svcName: svcName(r), status: r.status, created: r.created, fee: r.fee, paid: !!(r.pay && r.pay.ok), payAt: r.pay ? r.pay.at : 0 })).sort((a, b) => b.created - a.created);
+  const listSum0 = () => db.all().map(r => ({ ...reviewInfo(r), id: r.id, name: r.name, mobile: r.mobile, svc: r.svc, svcName: svcName(r), status: visibleStatus(r), created: r.created, fee: r.draft ? r.draft.fee : r.fee, payments: payments(r), received: amount(r), paid: settled(r), payAt: r.pay ? r.pay.at : 0 })).sort((a, b) => b.created - a.created);
   const newKey = () => String(parseInt(db.hash(db.rand() + ':' + db.now()).slice(0, 10), 16) % 1e6).padStart(6, '0');
 
+  // A row marked for cleanup is the durable retry record. Never remove it first.
+  const cleanFiles = r => {
+    db.trash(r.id);
+    for (const item of [...(r.voided || []), r.sign]) if (item && item.img) db.dropFile(item.img, (r.confirmedGone || []).includes(item.img));
+  };
+  const finishPurge = r => {
+    r.ackOkAtPurge = !!r.ack && code(r) === r.ack.code;
+    if (r.sign) r.sign.img = '';
+    for (const v of r.voided || []) delete v.img;
+    if (r.pay && r.pay.proof) r.pay.proof = { name: r.pay.proof.name, id: '' };
+    r.docs = r.docs.map(d => ({ label: d.label, name: d.name, id: '' }));
+    for (const k of ['preview', 'receipt']) if (r[k]) r[k] = { name: r[k].name, id: '' };
+    r.form = {}; if (r.ack) r.ack.form = {}; r.note = ''; r.purged = true;
+    delete r.cleanupFile; delete r.confirmedGone; delete r.cleanup; delete r.draft;
+    r.log.push({ t: db.now(), s: 'done', by: 'auto-delete' });
+    bump(r); db.put(r);
+  };
+  const noteMissing = (job, error) => {
+    if (!error.unavailableFile) return;
+    tx(() => {
+      const current = db.get(job.id);
+      if (current && current.cleanup === job.cleanup && revision(current) === revision(job) &&
+          current.cleanupFile !== error.unavailableFile) {
+        current.cleanupFile = error.unavailableFile;
+        bump(current); db.put(current);
+      }
+    });
+  };
   const api = {
     getPublic() { const c = cfg(); return { shop: pubShop(), services: c.services.filter(s => s.active), updates: c.updates.slice(0, 5), dates: pubDates() }; },
 
     // ---- visit booking: customer side ----
-    visitSlots() { const vs = visitsOf(cfg().shop.visits); if (!vs.on) return { on: false, days: [] }; return slotsFrom(db.visitAll(), db.now()); },
+    visitSlots() { const vs = visitsOf(cfg().shop.visits); if (!vs.on) return { on: false, days: [] }; return slotsFrom(db.activeSlots ? db.activeSlots() : db.visitAll(), db.now()); },
+    // Recovery never creates or changes a booking. Only a matching attempt
+    // from the originating tab can retrieve its receipt after a lost reply.
+    visitReceipt(token) {
+      if (typeof token !== 'string' || !/^[a-f0-9]{32}$/.test(token)) E('DETAILS');
+      const v = db.visitAll().find(x => x.attempt === token);
+      return v ? { id: v.id, key: v.key, visit: forBooker(v) } : null;
+    },
     visitBook(p) {
       p = p || {};
-      if (!visitsOf(cfg().shop.visits).on) E('NOVISIT');
+      const token = p.attempt;
+      if (token !== undefined && (typeof token !== 'string' || !/^[a-f0-9]{32}$/.test(token))) E('DETAILS');
       if (p.website) E('DETAILS');   // hidden field that only spam robots fill in
       const name = T(p.name, 60), mobile = T(p.mobile, 10), date = T(p.date, 10), time = T(p.time, 5);
       if (!name || !/^[6-9]\d{9}$/.test(mobile)) E('DETAILS');
-      const s = p.svc ? cfg().services.find(x => x.id === p.svc && x.active) : null;
-      if ((db.tries ? db.tries('visitnew') : 0) >= 40) E('BUSY');
+      let s, replay = false;
       const v = tx(() => {
         const all = db.visitAll(), today = dayStr(db.now());
+        const prior = token && all.find(x => x.attempt === token);
+        if (prior) {
+          if (prior.name !== name || prior.mobile !== mobile || prior.date !== date || prior.time !== time ||
+              prior.note !== T(p.note, 200) || prior.svc !== (p.svc || '')) E('DETAILS');
+          replay = true;
+          return prior;
+        }
+        C = db.cfg();
+        if (!visitsOf(C.shop.visits).on) E('NOVISIT');
+        s = p.svc ? C.services.find(x => x.id === p.svc && x.active) : null;
+        if (p.svc && !s) E('SERVICE');
+        if ((db.tries ? db.tries('visitnew') : 0) >= 40) E('BUSY');
         const day = slotsFrom(all, db.now()).days.find(d => d.date === date), slot = day && day.slots.find(x => x.t === time);
         if (!slot) E('SLOT'); if (slot.free < 1) E('SLOTFULL');
         // at most 2 upcoming visits for one mobile number
         if (all.filter(x => x.mobile === mobile && x.status === 'booked' && x.date >= today).length >= 2) E('VISITMAX');
         if (db.bump) db.bump('visitnew');
-        const v = { id: 'V-' + db.hash(db.rand() + ':' + db.now()).slice(0, 6).toUpperCase(), key: (db.hash(db.rand() + '|v1') + db.hash(db.rand() + '|v2')).slice(0, 32),
+        const v = { id: uniqueId('V-', id => all.some(row => row.id === id)), key: (db.hash(db.rand() + '|v1') + db.hash(db.rand() + '|v2')).slice(0, 32),
           name, mobile, date, time, svc: s ? s.id : '', svcName: s ? { en: s.en, hi: s.hi } : null, note: T(p.note, 200), status: 'booked', created: db.now() };
+        if (token) v.attempt = token;
         db.visitPut(v); return v;
       });
+      if (replay) return { id: v.id, key: v.key, visit: forBooker(v) };
       pushOwner('📅 Visit booked by ' + one(name).slice(0, 40), date + ' at ' + time + (s ? ' · ' + one(s.en).slice(0, 40) : '') + ' · ' + mobile, 'visit-' + v.id);
       mailOwner('Visit booked: ' + one(name).slice(0, 60) + ', ' + date + ' ' + time,
         'A customer booked a visit on your eMitra website.\n\nName: ' + one(name) + '\nMobile: ' + mobile + '\nDate: ' + date + '\nTime: ' + time +
         (s ? '\nFor: ' + s.en : '') + (v.note ? '\nNote: ' + v.note : '') + '\n\nSee all visits in your owner link under Visits.\n\nवेबसाइट पर दुकान आने का समय बुक हुआ। संचालक लिंक में "विज़िट" देखें।');
       return { id: v.id, key: v.key, visit: forBooker(v) };
     },
+    visitHistory(keys) {
+      if (!Array.isArray(keys) || keys.length > 6 || keys.some(k => !k || !k.id || !k.key)) E('DETAILS');
+      const rows = keys.length > 1 ? new Map(db.visitAll().map(v => [v.id, v])) : null;
+      return keys.map(k => {
+        try { return forBooker(visitOf(k.id, k.key, rows)); }
+        catch (e) {
+          if (e.message === 'VISIT') return null;
+          if (e.message === 'TRIES') return { retry: true };
+          throw e;
+        }
+      });
+    },
     visitGet(id, key) { return forBooker(visitOf(id, key)); },
     visitCancel(id, key) {
       const v0 = visitOf(id, key);
-      return forBooker(tx(() => { const v = db.visitGet(v0.id) || E('VISIT'); if (v.status !== 'booked') E('STATE'); v.status = 'cancelled'; v.by = 'customer'; db.visitPut(v); pushOwner('📅 Visit cancelled by ' + one(v.name).slice(0, 40), (v.date || '') + ' at ' + (v.time || ''), 'visit-' + v.id); return v; }));
+      const booked = tx(() => {
+        const v = db.visitGet(v0.id) || E('VISIT');
+        if (v.status !== 'booked') E('STATE');
+        v.status = 'cancelled'; v.by = 'customer'; db.visitPut(v); return v;
+      });
+      pushOwner('📅 Visit cancelled by ' + one(booked.name).slice(0, 40), (booked.date || '') + ' at ' + (booked.time || ''), 'visit-' + booked.id);
+      return forBooker(booked);
     },
 
     // ---- visit booking: owner side ----
@@ -223,7 +404,21 @@ function makeCore(db) {
     ownerVisitAct(tok, id, a) {
       owner(tok);
       if (!['done', 'noshow', 'cancelled', 'booked'].includes(a)) E('ACTION');
-      const v = tx(() => { const v = db.visitGet(id) || E('VISIT'); v.status = a; if (a === 'cancelled') v.by = 'owner'; db.visitPut(v); return v; });
+      const v = tx(() => {
+        const v = db.visitGet(id) || E('VISIT');
+        if (a === v.status) return v;
+        if (a === 'booked') {
+          const capacity = visitsOf(db.cfg().shop.visits).per;
+          const occupied = db.visitAll().filter(x => x.id !== id && x.status === 'booked' &&
+            x.date === v.date && x.time === v.time);
+          if (occupied.length >= capacity) E('SLOTFULL');
+          delete v.by;
+        }
+        v.status = a;
+        if (a === 'cancelled') v.by = 'owner';
+        db.visitPut(v);
+        return v;
+      });
       au('Visit ' + id + ': ' + a); const o = forBooker(v); o.created = v.created; o.by = v.by || ''; return o;
     },
 
@@ -247,11 +442,22 @@ function makeCore(db) {
 
     createRequest(p) {
       p = p || {};
-      const s = cfg().services.find(x => x.id === p.svc && x.active) || E('SERVICE');
+      const s = cfg().services.find(x => x.id === p.svc && x.active);
       const name = T(p.name, 80), mobile = T(p.mobile, 10);
       if (!name || !/^[6-9]\d{9}$/.test(mobile)) E('DETAILS');
       if (!p.consent) E('CONSENT');
       if (p.website) E('DETAILS');   // hidden field that only spam robots fill in
+      // New clients send a random per-submission token. Only its hash is stored.
+      if (p.submission != null && (typeof p.submission !== 'string' || !/^[0-9a-f]{32}$/.test(p.submission))) E('DETAILS');
+      const submission = p.submission ? db.hash('submission:' + p.submission + ':' + mobile + ':' + T(p.svc, 40)) : '';
+      const findExisting = () => submission && db.bySubmission(submission);
+      const receipt = r => ({ id: r.id, key: r.key, request: forCustomer(r) });
+      const previous = findExisting();
+      if (previous && previous.cleanup) E('STATE');
+      if (previous) return receipt(previous);
+      if (p.receiptOnly) return null;
+      if (!s) E(p.schema !== undefined ? 'SCHEMA' : 'SERVICE');
+      if (p.schema !== undefined && p.schema !== schema(s)) E('SCHEMA');
       // check everything before saving any file
       const list = checkFiles(p.docs), have = new Set(list.map(d => T(d.label, 120)));
       if (s.docs.some(d => !d.opt && !have.has(d.en))) E('DOCS');
@@ -261,40 +467,63 @@ function makeCore(db) {
       if ((db.tries ? db.tries(km) : 0) >= MAX_REQ_PER_MOBILE || (db.tries ? db.tries('reqnew') : 0) >= MAX_REQ_PER_HOUR) E('BUSY');
       if (db.bump) { db.bump(km); db.bump('reqnew'); }
       const id = tx(() => db.nextId());
-      const r = { id, key: newKey(), svc: s.id, svcN: { en: s.en, hi: s.hi }, name, mobile, note: T(p.note, 500), consent: { text: T(p.consentText, 400), at: db.now() },
-        docs: [], status: 'new', created: db.now(), fee: Number(s.fee) || 0, form: {}, preview: null, msg: '', sign: null, ack: null,
+      const r = { id, key: newKey(), svc: s.id, svcN: { en: s.en, hi: s.hi }, name, mobile, note: T(p.note, 500), requirements: s.docs, consent: { version: T(p.consentVersion, 30), text: T(p.consentText, 400), at: db.now() },
+        docs: [], status: 'new', created: db.now(), fee: feeValue(s.fee), form: {}, preview: null, msg: '', sign: null, ack: null,
         pay: null, appNo: '', receipt: null, voided: [], log: [] };
       r.docs = saveFiles(r.id, list);
       mark(r, 'new', 'customer');
-      tx(() => db.put(r));
+      if (submission) r.submission = submission;
+      let existing;
+      try {
+        // A concurrent retry can finish uploading before the first attempt commits.
+        existing = tx(() => {
+          const found = findExisting();
+          if (found && found.cleanup) E('STATE');
+          if (!found) {
+            const live = db.cfg().services.find(x => x.id === s.id && x.active);
+            if (!live || schema(live) !== schema(s)) E('SCHEMA');
+            db.put(r);
+          }
+          return found;
+        });
+      } catch (e) { discardUncommitted(id, r.docs); throw e; }
+      if (existing) { drop(r.docs); return receipt(existing); }
       pushOwner('📝 New request from ' + one(name).slice(0, 40), reqLine(r) + ' · ' + r.docs.length + (r.docs.length === 1 ? ' document' : ' documents'), 'req-' + r.id);
       mailOwner('New request ' + r.id + ': ' + one(s.en).slice(0, 60) + ' - ' + one(name).slice(0, 40),
         'New request on your website.\n\nRequest: ' + r.id + '\nService: ' + one(s.en) + '\nName: ' + one(name) + '\nMobile: ' + mobile + '\nDocuments: ' + r.docs.length + '\n\nOpen your owner page to check the documents.\n\nनया आवेदन आया है। दस्तावेज़ देखने के लिए संचालक पेज खोलें।');
-      return { id: r.id, key: r.key };
+      return receipt(r);
     },
     getRequest(id, m, k) { return forCustomer(cust(id, m, k)); },
-    getFile(id, m, k, which) {
-      const r = cust(id, m, k), f = which === 'receipt' ? r.receipt : r.preview;
+    getFile(id, m, k, which, rev) {
+      const r = cust(id, m, k); check(r, rev); const f = which === 'receipt' ? r.receipt : r.preview;
       if (!f || !f.id) E('NOTFOUND');
       return Object.assign({ name: f.name }, db.readFile(f.id));
     },
-    custResend(id, m, k, docs) {
+    custResend(id, m, k, docs, rev) {
       const r0 = cust(id, m, k); if (r0.status !== 'correction') E('STATE');
+      check(r0, rev);
+      const allowed = new Set(svcDocs(r0).map(d => d.en));
+      if (!docs || documentList(docs).some(d => !d || !allowed.has(d.label)) ||
+          new Set(docs.map(d => d.label)).size !== docs.length) E('DOCS');
+      if (checkFiles(docs).reduce((n, d) => n + d.data.length, 0) > MAX_REQ_BYTES) E('BIG');
       const saved = saveFiles(r0.id, docs);
       if (!saved.length) E('DOCS');
+      const replaced = [];
       try {
-        const out = forCustomer(mut(r0.id, r => {
+        const out = forCustomer(mut(r0.id, rev, r => {
           if (r.status !== 'correction') E('STATE');
-          saved.forEach(d => { const j = r.docs.findIndex(x => x.label === d.label); if (j >= 0) { drop([r.docs[j]]); r.docs[j] = d; } else r.docs.push(d); });
+          saved.forEach(d => { const j = r.docs.findIndex(x => x.label === d.label); if (j >= 0) { replaced.push(r.docs[j]); r.docs[j] = d; } else r.docs.push(d); });
+          delete r.receivedAt;
           r.msg = ''; mark(r, 'new', 'customer'); return r;
         }));
+        drop(replaced);
         pushOwner('📎 Corrected documents from ' + one(r0.name).slice(0, 40), reqLine(r0) + ' · ' + saved.length + (saved.length === 1 ? ' document' : ' documents') + ' sent again', 'req-' + r0.id);
         return out;
-      } catch (e) { drop(saved); throw e; }
+      } catch (e) { discardUncommitted(r0.id, saved); throw e; }
     },
-    custIssue(id, m, k, text) {
+    custIssue(id, m, k, text, rev) {
       const r0 = cust(id, m, k), t = T(text, 500) || E('MSG');
-      const out = forCustomer(mut(r0.id, r => {
+      const out = forCustomer(mut(r0.id, rev, r => {
         if (r.status !== 'preview') E('STATE');
         r.note = (r.note ? r.note + '\n' : '') + 'Customer asked to change: ' + t;
         mark(r, 'review', 'customer'); return r;
@@ -305,41 +534,50 @@ function makeCore(db) {
     custSign(id, m, k, p) {
       const r0 = cust(id, m, k); if (r0.status !== 'preview') E('STATE');
       p = p || {};
+      check(r0, p.rev);
+      feeValue(r0.fee);
       const n = T(p.name, 80);
       if (!n || !p.ok || !/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(p.img || '') || p.img.length > 6e5) E('SIGN');
       const at = db.now(), img = db.saveFile('approvals', r0.id + '-' + at + '.png', 'image/png', p.img);
       try {
-        const out = forCustomer(mut(r0.id, r => {
+        const out = forCustomer(mut(r0.id, p.rev, r => {
           if (r.status !== 'preview') E('STATE');
-          r.sign = { name: n, at, img };
+          r.sign = { name: n, at, img, revision: p.rev };
           r.ack = { code: '', id: r.id, svcName: svcName(r), name: r.name, mobile: r.mobile, form: JSON.parse(JSON.stringify(r.form)), fee: r.fee,
             preview: r.preview ? r.preview.name : '', consent: T(p.consentText, 400), signName: n, at, shop: cfg().shop.name };
           r.ack.code = code(r);
           mark(r, 'signed', 'customer');
-          if (r.pay) mark(r, 'paid', 'customer');   // already paid before a reopen: go straight back to paid
+          if (r.pay) mark(r, 'paid', 'customer');   // retain the claim for reconciliation
           return r;
         }));
         pushOwner('✍️ Form signed by ' + one(r0.name).slice(0, 40), reqLine(r0) + ' · checked and approved, next: payment', 'req-' + r0.id);
         return out;
-      } catch (e) { drop([{ id: img }]); throw e; }
+      } catch (e) {
+        try { tx(() => checkApproval(r0.id, img)); }
+        catch (failure) { db.deferApproval(r0.id, img); }
+        throw e;
+      }
     },
     // Customer says they paid: UTR number and/or a payment screenshot (at least one). The owner gets an email
     // naming the customer, with the screenshot attached, and a notification in the owner app.
-    custPaid(id, m, k, utr, proof) {
+    custPaid(id, m, k, utr, proof, rev) {
       const r0 = cust(id, m, k);
       utr = T(utr, 12);
       if (utr && !/^\d{12}$/.test(utr)) E('UTR');
       if (!utr && !(proof && proof.data)) E('UTR');
       if (r0.status !== 'signed') E('STATE');
+      check(r0, rev);
       // the screenshot is saved before taking the lock
       const pf = proof && proof.data ? saveFiles(r0.id, [{ label: 'Payment proof', name: T(proof.name, 120) || 'payment.jpg', data: proof.data }])[0] : null;
-      let old = null;
-      const out = mut(r0.id, r => {
-        if (r.status !== 'signed') { if (pf) drop([pf]); E('STATE'); }
-        old = r.pay && r.pay.proof;
-        r.pay = { utr, at: db.now(), mode: 'upi', ok: false, proof: pf }; r.payBad = null;
-        mark(r, 'paid', 'customer'); return r;
-      });
+      let old = null, out;
+      try {
+        out = mut(r0.id, rev, r => {
+          if (r.status !== 'signed') E('STATE');
+          old = r.pay && r.pay.proof;
+          r.pay = { amount: r.fee, utr, at: db.now(), mode: 'upi', ok: false, proof: pf }; r.payBad = null;
+          mark(r, 'paid', 'customer'); return r;
+        });
+      } catch (e) { if (pf) discardUncommitted(r0.id, [pf]); throw e; }
       if (old) drop([old]);
       pushOwner('💰 Payment to check from ' + one(r0.name).slice(0, 40), reqLine(r0) + ' · Rs ' + (Number(out.fee) || 0) + (utr ? ' · UTR ' + utr : '') + (pf ? ' · screenshot sent' : ''), 'pay-' + r0.id);
       mailOwner('Payment to check: ' + r0.id + ' - ' + one(r0.name).slice(0, 40) + ' - Rs ' + (Number(out.fee) || 0) + (pf ? ' (screenshot attached)' : ''),
@@ -357,17 +595,24 @@ function makeCore(db) {
       // at most 30 new chats an hour for the whole site (stops a robot from filling the sheet)
       if ((db.tries ? db.tries('chatnew') : 0) >= 30) E('BUSY');
       if (db.bump) db.bump('chatnew');
-      const c = { id: 'CH-' + db.hash(db.rand() + ':' + db.now()).slice(0, 8).toUpperCase(), key: (db.hash(db.rand() + '|k1') + db.hash(db.rand() + '|k2')).slice(0, 32),
+      const c = { id: '', key: (db.hash(db.rand() + '|k1') + db.hash(db.rand() + '|k2')).slice(0, 32),
         name, mobile, created: db.now(), last: db.now(), unreadO: 0, unreadV: 0, mailAt: db.now(), msgs: [] };
       addMsg(c, 'v', text);
-      tx(() => db.chatPut(c));
+      tx(() => {
+        c.id = uniqueId('CH-', id => db.chatGet(id));
+        db.chatPut(c);
+      });
       chatMail(c, text, true); pushOwner('💬 New chat from ' + one(c.name).slice(0, 40), (c.mobile ? c.mobile + ': ' : '') + one(text).slice(0, 120), 'chat-' + c.id);
       return { id: c.id, key: c.key, chat: forVisitor(c) };
     },
-    chatGet(id, key) {
+    chatGet(id, key, seen) {
       const c = chatOf(id, key);
-      if (c.unreadV) chatMut(c.id, x => { x.unreadV = 0; });   // write only when there is something new
-      return forVisitor(c);
+      if (!c.unreadV || seen !== (c.ownerSeq || 0)) return forVisitor(c);
+      return forVisitor(chatMut(c.id, x => {
+        // A reply arriving between display and acknowledgement is still unread.
+        if ((x.ownerSeq || 0) === seen) x.unreadV = 0;
+        return x;
+      }));
     },
     chatSend(id, key, text) {
       const c0 = chatOf(id, key), t = chatText(text);
@@ -375,7 +620,7 @@ function makeCore(db) {
       const c = chatMut(c0.id, c => {
         // at most 8 messages a minute from one visitor
         if (c.msgs.filter(m => m.by === 'v' && m.t > db.now() - 60e3).length >= 8) E('SLOW');
-        addMsg(c, 'v', t); c.unreadV = 0;
+        addMsg(c, 'v', t);
         if (!c.mailAt || db.now() - c.mailAt >= MAIL_GAP) { c.mailAt = db.now(); mail = true; }
         return c;
       });
@@ -428,6 +673,7 @@ function makeCore(db) {
     ownerDevLogin() { if (!db.devOk || !db.devOk()) E('NOTOWNER'); au('Opened on remembered phone'); return db.newToken(); },
     ownerDevice(tok, op) { owner(tok); if (!db.devAdd) return ''; if (op === 'del') { db.devDel(); au('Phone forgotten'); return ''; } au('Phone remembered'); return db.devAdd(); },
     ownerPing(tok) { owner(tok); return true; },   // keeps the login alive while the owner is typing
+    ownerSpeed(tok) { owner(tok); return db.speedReport ? db.speedReport() : []; },
     ownerLog(tok) { owner(tok); return db.auditList(); },
     ownerList(pin) {
       owner(pin);
@@ -438,57 +684,146 @@ function makeCore(db) {
     ownerFile(pin, id, fid) {
       owner(pin);
       const r = db.get(id) || E('NOTFOUND');
-      const f = [...r.docs, r.preview, r.receipt, r.pay && r.pay.proof].filter(Boolean).find(x => x.id && x.id === fid) || E('NOTFOUND');
+      const f = [...r.docs, r.preview, r.draft && r.draft.preview, r.receipt, r.pay && r.pay.proof].filter(Boolean).find(x => x.id && x.id === fid) || E('NOTFOUND');
       return Object.assign({ name: f.name }, db.readFile(f.id));
     },
     ownerAct(pin, id, a, p) {
       owner(pin);
       p = p || {};
       const editing = ['new', 'review', 'correction', 'preview'];
-      if (a === 'delete') { tx(() => { db.get(id) || E('NOTFOUND'); db.del(id); }); db.trash(id); au('Deleted ' + id); return null; }
+      if (['keep', 'archive', 'restore', 'delete', 'retryPurge'].includes(a)) {
+        const purge = a === 'retryPurge', cleaning = purge || a === 'delete';
+        const record = tx(() => {
+          const r = db.get(id) || E('NOTFOUND');
+          // Review choices intentionally do not reset inactivity. Compare them separately.
+          const current = reviewInfo(r);
+          if (['activity', 'keep', 'archived'].some(k => p[k] !== undefined && p[k] !== current[k])) E('STATE');
+          if (p.rev !== revision(r) || (r.cleanup && !cleaning)) E('STATE');
+          if (purge && (r.cleanup !== 'purge' || r.status !== 'done' || r.purged ||
+              !r.doneAt || r.doneAt >= db.now() - KEEP_DAYS * 864e5)) E('STATE');
+          if (!purge && r.cleanup === 'purge') E('STATE');
+          if (p.confirmGone) {
+            if (!cleaning || !r.cleanup || r.cleanupFile !== p.confirmGone) E('STATE');
+            r.confirmedGone = [...new Set([...(r.confirmedGone || []), p.confirmGone])];
+          }
+          delete r.cleanupFile;
+          // Filing decisions do not change any customer content or consent.
+          if (!cleaning) r.contentRev = r.contentRev == null ? revision(r) : r.contentRev;
+          bump(r);
+          if (cleaning) { r.cleanup = purge ? 'purge' : 'delete'; db.put(r); }
+          else {
+            if (r.status === 'done') E('STATE');
+            r.reviewChoice = a === 'restore' ? '' : a;
+            db.put(r);
+          }
+          return r;
+        });
+        if (cleaning) {
+          try {
+            if (p.confirmGone) au('Owner confirmed permanently deleted signature for ' + id);
+            retryApprovals(id, record.confirmedGone);
+            cleanFiles(record);
+            tx(() => {
+              const current = db.get(id);
+              if (!current) return;
+              if (current.cleanup !== record.cleanup || revision(current) !== revision(record)) E('STATE');
+              if (purge) finishPurge(current);
+              else db.del(id);
+            });
+          } catch (e) {
+            noteMissing(record, e);
+            au('Manual cleanup pending ' + id);
+            E('CLEANUP');
+          }
+        }
+        au(a + ' ' + id);
+        return a === 'delete' ? null : forOwner(purge ? db.get(id) : record);
+      }
       // a file upload is saved before taking the lock
+      const replaced = [];
       let file = null;
-      if (a === 'previewFile' || a === 'receipt') { const r0 = db.get(id) || E('NOTFOUND'); file = saveFiles(r0.id, [p.file])[0] || E('FILE'); }
+      if (a === 'previewFile' || a === 'receipt') { const r0 = db.get(id) || E('NOTFOUND'); check(r0, p.rev); if (r0.purged) E('STATE'); file = saveFiles(r0.id, [p.file])[0] || E('FILE'); }
       try {
-        const r = mut(id, r => {
-          const st = r.status, can = (...s) => s.includes(st) || E('STATE');
+        const r = mut(id, p.rev, r => {
+          const st = visibleStatus(r), can = (...s) => s.includes(st) || E('STATE');
+          const draft = r.draft || { form: r.form, fee: r.fee, preview: r.preview, msg: '' };
           const grab = () => {
-            if (p.form) { const o = {}; Object.keys(p.form).slice(0, 40).forEach(k => { o[T(k, 80)] = T(p.form[k], 300); }); r.form = o; }
-            if (p.fee !== undefined && p.fee !== '' && !isNaN(p.fee)) r.fee = Math.max(0, Number(p.fee));
+            if (p.form) { const o = {}; Object.keys(p.form).slice(0, 40).forEach(k => { o[T(k, 80)] = T(p.form[k], 300); }); draft.form = o; }
+            if (p.fee !== undefined) draft.fee = feeValue(p.fee);
+            if (p.msg !== undefined) draft.msg = T(p.msg, 500);
+            r.draft = draft;
           };
+          // Sending a preview or requesting corrections also explicitly acknowledges the upload.
+          if (st === 'new' && ['receive', 'preview', 'fix'].includes(a)) {
+            mark(r, 'review', 'owner');
+            r.receivedAt = r.log[r.log.length - 1].t;
+            r.log[r.log.length - 1].receipt = true;
+          }
           switch (a) {
-            case 'draft': can(...editing); grab(); if (st === 'new') mark(r, 'review', 'owner'); break;
-            case 'preview': can(...editing); grab(); r.msg = T(p.msg, 500); mark(r, 'preview', 'owner'); break;
-            case 'fix': can(...editing); grab(); r.msg = T(p.msg, 500) || E('MSG'); mark(r, 'correction', 'owner'); break;
-            case 'previewFile': can(...editing); grab(); drop([r.preview]); r.preview = file; break;
-            case 'confirmPay': can('paid'); if (!r.pay) E('PAY'); r.pay.ok = true; r.log.push({ t: db.now(), s: 'paid', by: 'owner' }); break;
+            case 'receive': can('new'); break;
+            case 'draft':
+            case 'previewFile':
+              can(...editing); grab();
+              if (a === 'previewFile') {
+                if (draft.preview && (!r.preview || draft.preview.id !== r.preview.id)) replaced.push(draft.preview);
+                draft.preview = file;
+              }
+              // Withdraw an outstanding invitation to sign before editing further.
+              if (st === 'preview') mark(r, 'review', 'owner');
+              break;
+            case 'preview':
+              can(...editing); grab();
+              if (r.preview && r.preview.id !== (draft.preview && draft.preview.id)) replaced.push(r.preview);
+              Object.assign(r, draft); delete r.draft; mark(r, 'preview', 'owner'); break;
+            case 'fix':
+              can(...editing); grab(); r.msg = T(p.msg, 500) || E('MSG'); draft.msg = ''; mark(r, 'correction', 'owner'); break;
+            case 'verifyAmount':
+              can('paid');
+              if (!unknownAmount(r) || !Number.isFinite(p.amount) || p.amount < 0) E('PAY');
+              r.pay.amount = feeValue(p.amount); r.pay.ok = true;
+              r.log.push({ t: db.now(), s: 'paid', by: 'owner', verifiedAmount: p.amount }); break;
+            case 'confirmPay':
+              can('paid'); if (!r.pay || r.pay.ok || unknownAmount(r)) E('PAY');
+              if (r.pay.amount == null) r.pay.amount = r.fee;
+              r.pay.ok = true; r.log.push({ t: db.now(), s: 'paid', by: 'owner' }); break;
+            case 'adjust': {
+              can('paid');
+              const delta = r.fee - amount(r);
+              if (!r.pay || !r.pay.ok || !delta || p.delta !== delta) E('PAY');
+              r.pay.entries = payments(r).concat({ at: db.now(), amount: delta });
+              r.pay.amount = r.fee;
+              r.log.push({ t: db.now(), s: 'paid', by: 'owner', delta }); break;
+            }
             case 'payBad': {   // UTR not found in the bank: back to "signed" so the customer can pay again
               can('paid'); if (!r.pay || r.pay.ok) E('STATE');
               r.payBad = { utr: r.pay.utr, at: db.now(), why: T(p.msg, 300) };
-              if (r.pay.proof) drop([r.pay.proof]); r.pay = null; mark(r, 'signed', 'owner'); break;
+              if (r.pay.proof) replaced.push(r.pay.proof); r.pay = null; mark(r, 'signed', 'owner'); break;
             }
-            case 'cash': can('signed'); r.pay = { utr: 'CASH', at: db.now(), mode: 'cash', ok: true }; r.payBad = null; mark(r, 'paid', 'owner'); break;
-            case 'submitted': can('paid'); if (!r.pay || !r.pay.ok) E('PAY'); r.appNo = T(p.appNo, 60); mark(r, 'submitted', 'owner'); break;
-            case 'receipt': can('submitted', 'done'); drop([r.receipt]); r.receipt = file; break;
+            case 'cash': can('signed'); r.pay = { amount: r.fee, utr: 'CASH', at: db.now(), mode: 'cash', ok: true }; r.payBad = null; mark(r, 'paid', 'owner'); break;
+            case 'submitted': can('paid'); if (!settled(r)) E('PAY'); r.appNo = T(p.appNo, 60); mark(r, 'submitted', 'owner'); break;
+            case 'receipt': can('submitted', 'done'); replaced.push(r.receipt); r.receipt = file; break;
             case 'done': can('submitted'); if (p.msg) r.msg = T(p.msg, 500); mark(r, 'done', 'owner'); break;
             case 'reopen': {
               can('signed', 'paid');
               const why = T(p.why, 300) || E('MSG');
-              (r.voided = r.voided || []).push({ code: r.ack && r.ack.code, name: r.sign && r.sign.name, at: db.now(), why });
+              if (r.pay && r.pay.amount == null && !unknownAmount(r)) r.pay.amount = r.fee;
+              (r.voided = r.voided || []).push({ img: r.sign && r.sign.img, code: r.ack && r.ack.code, name: r.sign && r.sign.name, at: db.now(), why });
               r.sign = null; r.ack = null; r.msg = why; mark(r, 'review', 'owner'); break;
             }
             default: E('ACTION');
           }
           return r;
-        });
+        }, a === 'draft' || a === 'previewFile');
+        drop(replaced);
         au(a + ' ' + r.id); return forOwner(r);
-      } catch (e) { if (file) drop([file]); throw e; }
+      } catch (e) { if (file) discardUncommitted(id, [file]); throw e; }
     },
     ownerSaveService(pin, s) {
       owner(pin); s = s || {};
-      const o = { id: T(s.id, 40) || ('s' + db.now().toString(36)), en: T(s.en, 120) || E('NAME'), hi: T(s.hi, 120), fee: Math.max(0, Number(s.fee) || 0), active: !!s.active, cat: ['id', 'cert', 'edu', 'bill', 'other'].includes(s.cat) ? s.cat : 'other',
-        docs: (s.docs || []).slice(0, 20).map(d => ({ en: T(d.en, 120), hi: T(d.hi, 120), opt: !!d.opt })).filter(d => d.en),
+      const o = { id: T(s.id, 40) || ('s' + db.now().toString(36)), en: T(s.en, 120) || E('NAME'), hi: T(s.hi, 120), fee: feeValue(s.fee), active: !!s.active, cat: ['id', 'cert', 'edu', 'bill', 'other'].includes(s.cat) ? s.cat : 'other',
+        docs: documentList(s.docs).map(d => ({ en: T(d.en, 120), hi: T(d.hi, 120), opt: !!d.opt })).filter(d => d.en),
         fields: (s.fields || []).slice(0, 30).map(f => T(f, 80)).filter(Boolean) };
+      if (new Set(o.docs.map(d => d.en)).size !== o.docs.length || o.docs.length !== (s.docs || []).length) E('DOCS');
       const out = tx(() => { const c = db.cfg(); const i = c.services.findIndex(x => x.id === o.id); if (i >= 0) c.services[i] = o; else c.services.push(o); setCfg(c); return c.services; });
       au('Saved service: ' + o.en); return out;
     },
@@ -529,28 +864,47 @@ function makeCore(db) {
         if (review !== undefined) c.shop.review = review;
         setCfg(c);
       });
-      au('Saved settings'); return { shop: ownShop(), tok };
+      au('Saved settings');
+      const result = { shop: ownShop(), tok };
+      // A log read failure must not turn an already committed save into a retry.
+      try { result.log = db.auditList(); } catch (ignored) {}
+      try { result.catalogue = api.getPublic(); } catch (ignored) {}
+      return result;
     },
     /* Runs daily: 30 days after a job is completed, deletes the documents, the signature picture and the form details.
        Also deletes chats 30 days after their last message, and visit bookings 30 days after the visit date.
        Kept: request ID, name, mobile, service, dates, and the approval code (with a note that it matched at deletion time). */
     purgeOld() {
+      retryApprovals();
       const cut = db.now() - KEEP_DAYS * 864e5; let n = 0;
       db.all().forEach(r0 => {
         if (r0.status !== 'done' || !r0.doneAt || r0.doneAt >= cut || r0.purged) return;
-        db.trash(r0.id);
-        mut(r0.id, r => {
-          r.ackOkAtPurge = !!r.ack && code(r) === r.ack.code;
-          if (r.sign && r.sign.img) { drop([{ id: r.sign.img }]); r.sign.img = ''; }
-          if (r.pay && r.pay.proof) { drop([r.pay.proof]); r.pay.proof = { name: r.pay.proof.name, id: '' }; }
-          r.docs = r.docs.map(d => ({ label: d.label, name: d.name, id: '' })); r.preview = r.preview ? { name: r.preview.name, id: '' } : null; r.receipt = r.receipt ? { name: r.receipt.name, id: '' } : null;
-          r.form = {}; if (r.ack) r.ack.form = {}; r.note = ''; r.purged = true;
-          r.log.push({ t: db.now(), s: 'done', by: 'auto-delete' }); return r;
-        });
-        n++;
+        if (r0.cleanup === 'delete') return;
+        let job;
+        try {
+          job = tx(() => {
+            const r = db.get(r0.id);
+            if (!r || r.status !== 'done' || !r.doneAt || r.doneAt >= cut || r.purged || r.cleanup === 'delete') return null;
+            if (!r.cleanup) { r.cleanup = 'purge'; bump(r); db.put(r); }
+            return r;
+          });
+          if (!job) return;
+          cleanFiles(job);
+          tx(() => {
+            const r = db.get(job.id);
+            if (!r || r.cleanup !== 'purge' || revision(r) !== revision(job)) return;
+            finishPurge(r); n++;
+          });
+        } catch (e) { if (job) noteMissing(job, e); au('Completed cleanup pending ' + r0.id); }
       });
       // chats: deleted 30 days after the last message
-      if (db.chatAll) db.chatAll().forEach(c => { if (c.last < cut) { tx(() => db.chatDel(c.id)); n++; } });
+      if (db.chatAll) db.chatAll().forEach(c => {
+        if (c.last >= cut) return;
+        tx(() => {
+          const latest = db.chatGet(c.id);
+          if (latest && latest.last < cut) { db.chatDel(c.id); n++; }
+        });
+      });
       // visit bookings: deleted 30 days after the visit date
       const dcut = dayStr(cut);
       if (db.visitAll) db.visitAll().forEach(v => { if (v.date < dcut) { tx(() => db.visitDel(v.id)); n++; } });
@@ -560,10 +914,23 @@ function makeCore(db) {
   // Speed: every document of one request in ONE call (for "Download all" and instant View)
   api.ownerFiles = (tok, id) => { owner(tok); const r = db.get(id) || E('NOTFOUND'); return r.docs.filter(d => d.id).map(d => Object.assign({ id: d.id, name: d.name, label: d.label }, db.readFile(d.id))); };
   // Speed: the owner dashboard gets everything it needs in ONE call (one Google start-up instead of four)
-  api.ownerBoot = tok => { owner(tok); return { list: listSum(), cfg: api.ownerCfg(tok), chats: api.ownerChats(tok), visits: api.ownerVisits(tok) }; };
+  // Read versions first. A concurrent change then forces a refresh on the next poll.
+  const versions = () => db.versions ? db.versions() : {};
+  api.ownerBoot = tok => { owner(tok); return { versions: versions(), list: listSum(), cfg: api.ownerCfg(tok), chats: api.ownerChats(tok), visits: api.ownerVisits(tok) }; };
   // Background check while the dashboard is open: new chats, and (when asked) new or changed requests and visits.
   // Like other background checks it does not keep the login alive.
-  api.ownerPoll = (tok, w) => { owner(tok, true); w = w || {}; const o = { chats: api.ownerChats(tok, true) }; if (w.list) o.list = listSum(); if (w.visits) o.visits = api.ownerVisits(tok, true); return o; };
+  api.ownerPoll = (tok, w) => {
+    owner(tok, true);
+    w = w || {};
+    const v = versions(), seen = w.versions || {}, o = { versions: v };
+    // Unknown versions (older clients, cache eviction) always get a full result.
+    if (!v.chatv || v.chatv !== seen.chatv) o.chats = api.ownerChats(tok, true);
+    if (w.list && (!v.rqv || v.rqv !== seen.rqv)) o.list = listSum();
+    if (w.visits && (!v.visitv || v.visitv !== seen.visitv)) o.visits = api.ownerVisits(tok, true);
+    // Do not acknowledge a change while the visits tab is closed.
+    if (!w.visits) o.versions = { ...v, visitv: seen.visitv || '' };
+    return o;
+  };
   /* Phone alerts while the app is closed (needs the Google backend; not in the demo).
      op 'key': the public signing key the phone needs; 'add': this phone's push address, gives back the phone's secret key;
      'del': stop alerts on this phone ('*' = on every phone); 'test': send a test alert. */

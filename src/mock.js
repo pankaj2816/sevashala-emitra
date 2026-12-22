@@ -11,6 +11,7 @@ function mockDb() {
   const db = {
     cfg: () => cp(D.cfg), setCfg: c => { D.cfg = cp(c); save(); },
     get: id => D.req[id] ? cp(D.req[id]) : null,
+    bySubmission: hash => cp(Object.values(D.req).find(r => r.submission === hash) || null),
     all: () => Object.values(D.req).map(cp),
     put: r => { D.req[r.id] = cp(r); save(); },
     del: id => { delete D.req[id]; save(); },
@@ -20,6 +21,9 @@ function mockDb() {
     fileUrl: () => '',
     trash: folder => { for (const k in D.files) if (D.files[k].folder === folder) delete D.files[k]; save(); },
     hash: s => { let a = 2166136261, b = 5381, c = 7; for (let i = 0; i < s.length; i++) { const x = s.charCodeAt(i); a = Math.imul(a ^ x, 16777619) >>> 0; b = (Math.imul(b, 33) ^ x) >>> 0; c = (Math.imul(c, 31) + x) >>> 0; } return [a, b, c].map(v => v.toString(16).padStart(8, '0')).join(''); },
+    deferApproval: (id, file) => { (D.pendingApprovals ||= {})[file] = id; save(); },
+    pendingApprovals: () => Object.entries(D.pendingApprovals || {}).map(([file,id]) => ({ file,id })),
+    clearApproval: file => { delete D.pendingApprovals[file]; save(); },
     dropFile: id => { delete D.files[id]; save(); },
     rand: () => { const a = new Uint32Array(4); crypto.getRandomValues(a); return Array.from(a).join('-'); },
     tx: fn => fn(),
