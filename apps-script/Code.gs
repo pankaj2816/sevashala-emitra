@@ -1,3 +1,5 @@
+// Earliest observable point in this file. Platform startup before this is external.
+const SCRIPT_START_MS_ = Date.now();
 /* eMitra portal: Google Apps Script backend.
    Documents go to a private Google Drive folder, requests and chats to a Google Sheet, all in the shop's own Google account.
    Business logic is in Core.gs. Shop details and starting services are in Config.gs (made by build.py from client.json). */
@@ -87,9 +89,9 @@ function doGet() {
 //   - PIN 8 to 32 characters; 5 wrong tries lock website login for 15 minutes, 10 in 6 hours lock it for 6 hours
 //     (and email the shop); the private Google owner link has its own separate limit, so it still works during a lock
 //   - every owner action needs a login token that ends after 15 minutes without use
-const API_FNS_ = ['getPublic', 'createRequest', 'getRequest', 'getFile', 'custResend', 'custIssue', 'custSign', 'custPaid',
-  'chatStart', 'chatGet', 'chatSend', 'visitSlots', 'visitBook', 'visitGet', 'visitCancel',
-  'ownerStatus', 'ownerSetPin', 'ownerLogin', 'ownerBoot', 'ownerPoll', 'ownerFiles', 'ownerLogout', 'ownerPing', 'ownerLog', 'ownerList', 'ownerCfg', 'ownerGet', 'ownerFile',
+const API_FNS_ = ['reportSpeed', 'uploadPart', 'getPublic', 'createRequest', 'getRequest', 'getFile', 'custResend', 'custIssue', 'custSign', 'custPaid',
+  'chatStart', 'chatGet', 'chatSend', 'visitSlots', 'visitReceipt', 'visitBook', 'visitHistory', 'visitGet', 'visitCancel',
+  'ownerStatus', 'ownerSetPin', 'ownerLogin', 'ownerBoot', 'ownerPoll', 'ownerFiles', 'ownerLogout', 'ownerPing', 'ownerSpeed', 'ownerLog', 'ownerList', 'ownerCfg', 'ownerGet', 'ownerFile',
   'ownerAct', 'ownerSaveService', 'ownerDelService', 'ownerAddUpdate', 'ownerSaveUpdate', 'ownerDelUpdate', 'ownerSaveShop',
   'ownerChats', 'ownerChat', 'ownerChatSend', 'ownerSaveQuick', 'ownerTestEmail', 'ownerVisits', 'ownerVisitAct',
   'ownerSaveDate', 'ownerDelDate', 'ownerChatDel', 'ownerPush', 'pushPeek', 'ownerDevice', 'ownerDevLogin'];
@@ -136,25 +138,122 @@ function gUser_() {
   cache.put(key, want, Math.min(Math.floor(left), 21600));
   return want;
 }
+// Customer uploads use ordinary text POSTs. Stage only bounded base64 data,
+// never request metadata. Temporary parts expire even if the tab is closed.
+const PART_SIZE_ = 1800000, CACHE_SLICE_ = 90000;
+function partKeys_(token, mobile, index, size) {
+  if (typeof token !== 'string' || !/^[a-f0-9]{32}$/.test(token) ||
+      typeof mobile !== 'string' || !/^[6-9]\d{9}$/.test(mobile) ||
+      !Number.isInteger(index) || index < 0 || index >= Math.ceil(30e6 / PART_SIZE_) ||
+      !Number.isInteger(size) || size < 1 || size > PART_SIZE_ || index * PART_SIZE_ + size > 30e6) throw Error('BIG');
+  const prefix = 'upload:' + sha_(token + ':' + mobile) + ':' + index + ':';
+  return Array.from({ length: Math.ceil(size / CACHE_SLICE_) }, (_, i) => prefix + i);
+}
+function uploadPart_(token, mobile, index, data) {
+  if (typeof data !== 'string' || /[^A-Za-z0-9+/=]/.test(data)) throw Error('FILE');
+  const keys = partKeys_(token, mobile, index, data.length);
+  const limits = CacheService.getScriptCache();
+  const k = 'uploadCount:' + mobile;
+  if (cnt_(limits, k) >= 100 || cnt_(limits, 'uploadCount') >= 600) throw Error('BUSY');
+  win_(limits, k, 3600); win_(limits, 'uploadCount', 3600);
+  const values = {};
+  keys.forEach((key, i) => { values[key] = data.slice(i * CACHE_SLICE_, (i + 1) * CACHE_SLICE_); });
+  try { CacheService.getUserCache().putAll(values, 1800); }
+  catch (e) { throw Error('PARTS'); }
+  return data.length;
+}
+function restoreParts_(p) {
+  if (!Array.isArray(p.docs) || p.docs.length > 20) throw Error('DOCS');
+  let total = 0;
+  for (const d of p.docs) {
+    if (!d || !Number.isInteger(d.length) || d.length <= 0 || d.length > 7e6 ||
+        !/^data:(image\/jpeg|image\/png|application\/pdf);base64,$/.test(d.data)) throw Error('FILE');
+    total += d.length;
+  }
+  if (!total || total > 30e6) throw Error('BIG');
+  const cache = CacheService.getUserCache(), used = [], slices = [];
+  try {
+    for (let i = 0; i * PART_SIZE_ < total; i++) {
+      const size = Math.min(PART_SIZE_, total - i * PART_SIZE_);
+      const keys = partKeys_(p.submission, p.mobile, i, size);
+      const values = cache.getAll(keys);
+      const part = keys.map(key => values[key]).join('');
+      if (part.length !== size) throw Error('PARTS');
+      slices.push(part); used.push(...keys);
+    }
+    const data = slices.join('');
+    let offset = 0;
+    for (const d of p.docs) {
+      d.data += data.slice(offset, offset + d.length);
+      offset += d.length;
+    }
+  } catch (e) { throw Error('PARTS'); }
+  finally { if (used.length) try { cache.removeAll(used); } catch (e) {} }
+}
 function doPost(e) {
-  let out;
+  const began = Date.now();
+  let out, operation, stats, browserTiming, measure, batch, parsed;
   try {
     const q = JSON.parse(e.postData.contents);
+    parsed = Date.now();
+    batch = Number.isSafeInteger(q.batch) && q.batch >= 0 ? q.batch : undefined;
     if (API_FNS_.indexOf(q.fn) < 0) throw new Error('ACTION');
+    operation = q.fn === 'getPublic' ? 'catalogue' :
+      /^(getRequest|getFile|custIssue)$/.test(q.fn) ? 'tracking' :
+      /^visit/.test(q.fn) ? 'booking' :
+      /^(createRequest|uploadPart|custResend)$/.test(q.fn) ? 'uploads' :
+      q.fn === 'custPaid' ? 'payment' : q.fn === 'custSign' ? 'signing' : null;
     API_CTX_ = true;
     API_G_ = typeof q.g === 'string' ? q.g : '';
     API_D_ = typeof q.d === 'string' ? q.d : '';
-    out = { v: run_(q.fn, Array.isArray(q.a) ? q.a : []) };
+    const args = Array.isArray(q.a) ? q.a : [];
+    if (q.fn === 'createRequest' && args[0] && args[0].staged) restoreParts_(args[0]);
+    if (q.fn === 'reportSpeed') {
+      out = {recorded: !!logWebTiming_(q.timing, null, null, batch, q.retry === true)};
+    } else if (q.fn === 'getPublic') {
+      stats = {phases:{}};
+      browserTiming = q.timing;
+      measure = q.measure === true;
+      out = { v: publicCatalogue_(q.snapshot, stats) };
+    } else out = { v: q.fn === 'uploadPart' ? uploadPart_(...args) : run_(q.fn, args) };
   } catch (err) {
     // only our own short error codes go back to the browser, never internal error text
     const m = String(err && err.message || err);
     out = { e: /^[A-Z]{2,12}$/.test(m) ? m : 'ERROR' };
   }
+  // Only fixed operation names and numeric durations. Never retain arguments.
+  const elapsed = Math.max(0, Date.now() - began);
+  const priority = elapsed >= 2000 || !!(out && out.e);
+  if (measure) out.recorded = false;
+  const delayedReport = browserTiming && (browserTiming.catalogueMax >= 2000 || browserTiming.catalogueFailures > 0);
+  // Draw independently of latency so priority events cannot bias the mean.
+  // New clients deliver browser statistics after the catalogue arrives.
+  // Keep a smaller independent sample of fast catalogue checks.
+  const rate = operation === 'catalogue' && measure && !browserTiming ? 0.05 : 0.2;
+  const randomSample = !!operation && Math.random() < rate;
+  if (operation && (priority || delayedReport || randomSample)) try {
+    const recorded = logWebTiming_(browserTiming, (priority || randomSample) && stats && !(out && out.e) ? stats : null,
+      {name:operation, randomSample, ms:elapsed, failed:!!(out && out.e)}, batch);
+    if (measure) out.recorded = !!recorded;
+    if (priority && !recorded) console.log('Unstored operation', operation, elapsed, !!out.e);
+  } catch (ignored) {}
+  if (measure && out && !out.e) {
+    out.serverMs = Math.max(0, Date.now() - began);
+    out.phases = {
+      init: typeof SCRIPT_START_MS_ === 'number' ? Math.max(0,began-SCRIPT_START_MS_) : 0,
+      parse: parsed-began, cache: stats.phases.cache || 0, sheet: stats.phases.sheet || 0,
+      catalogue: stats.ms, reporting: Math.max(0,out.serverMs-elapsed)
+    };
+    // Time the real serialization once. Add only this numeric field to the envelope.
+    const before = Date.now(), json = JSON.stringify(out);
+    const ms = Math.max(0,Date.now()-before);
+    return ContentService.createTextOutput(json.slice(0,-1)+',"serializeMs":'+ms+'}').setMimeType(ContentService.MimeType.JSON);
+  }
   return ContentService.createTextOutput(JSON.stringify(out === undefined ? null : out)).setMimeType(ContentService.MimeType.JSON);
 }
 
 /* Storage adapter: Google Sheet + Drive */
-function gdb_() {
+function gdb_(catalogueRevision, stats) {
   const props = PropertiesService.getScriptProperties();
   const sheetId = props.getProperty('SHEET');
   if (!sheetId) throw new Error('SETUP');
@@ -166,6 +265,7 @@ function gdb_() {
   const CF = () => cf_ || (cf_ = SS().getSheetByName('Config'));
   const ROOT = () => root_ || (root_ = DriveApp.getFolderById(props.getProperty('ROOT')));
   const cache = CacheService.getScriptCache();
+  const changed = new Set();
   let inTx = false;   // inside the write lock the config is always read from the sheet, never from the cache
   const rowOf = id => { const f = RQ().getRange('A:A').createTextFinder(id).matchEntireCell(true).findNext(); return f ? f.getRow() : 0; };
   const folder = name => { const it = ROOT().getFoldersByName(name); return it.hasNext() ? it.next() : ROOT().createFolder(name); };
@@ -175,28 +275,88 @@ function gdb_() {
   const CHUNK = 45000;
   // Speed: a copy of the config (services, fees, notices, shop details) is kept in the script cache, so the website's
   // most common call (getPublic) does not open the spreadsheet at all. Every save updates the copy at once.
-  const cfgCache = j => { try { cache.put('cfg', j, 21600); } catch (e) { try { cache.remove('cfg'); } catch (e2) {} } };
-  const cfgRead = () => {
-    if (!inTx) { const hit = cache.get('cfg'); if (hit) try { return JSON.parse(hit); } catch (e) {} }
+  // A delayed reader can only populate the generation it started with.
+  const cfgRead = (fresh = false) => {
+    let key;
+    if (!inTx && !fresh) try {
+      const rev = catalogueRevision || cache.get('publicRev');
+      if (rev) {
+        key = 'cfg:' + rev;
+        const hit = cache.get(key);
+        if (hit) return JSON.parse(hit);
+      }
+    } catch (e) {}
+    const sheetStart = Date.now();
+    if (stats) stats.sheet = true;
     const n = Math.max(1, CF().getLastRow()); const j = CF().getRange(1, 1, n, 1).getValues().map(v => String(v[0] || '')).join('');
-    const c = JSON.parse(j); cfgCache(j); return c;
+    if (stats && stats.phases) stats.phases.sheet = Date.now()-sheetStart;
+    const c = JSON.parse(j);
+    if (key) try { cache.put(key, j, 21600); } catch (e) {}
+    return c;
   };
+  let stagedConfig;
   const cfgWrite = c => {
     const j = JSON.stringify(c), parts = [];
     for (let i = 0; i < j.length; i += CHUNK) parts.push([j.slice(i, i + CHUNK)]);
     const old = CF().getLastRow();
     const rg = CF().getRange(1, 1, parts.length, 1); rg.setNumberFormat('@'); rg.setValues(parts);
     if (old > parts.length) CF().getRange(parts.length + 1, 1, old - parts.length, 1).clearContent();
-    cfgCache(j);
+    stagedConfig = j;
   };
   const chatRow = (sh, id) => { const f = sh.getRange('A:A').createTextFinder(String(id)).matchEntireCell(true).findNext(); return f ? f.getRow() : 0; };
   const sess = () => props.getProperty('SESS') || '0';   // changes when the PIN changes, so old sessions stop working
   return {
     cfg: cfgRead,
+    paymentUpi: () => cfgRead(true).shop.upi,
+    deferApproval: (id, file) => props.setProperty('pendingApproval:' + file, id),
+    pendingApprovals: () => Object.entries(props.getProperties())
+      .filter(([key]) => key.startsWith('pendingApproval:'))
+      .map(([key, id]) => ({ id, file: key.slice('pendingApproval:'.length) })),
+    clearApproval: file => props.deleteProperty('pendingApproval:' + file),
+    speedReport: () => speedDays_(props, Date.now()),
     push: pushDb_(),   // phone alerts (see below)
-    setCfg: cfgWrite,
+    setCfg: c => { cfgWrite(c); changed.add('publicRev'); },
     // short lock only around reading and writing the sheet; uploads to Drive happen outside it
-    tx: fn => { const lock = LockService.getScriptLock(); lock.waitLock(20000); inTx = true; try { const out = fn(); SpreadsheetApp.flush(); return out; } finally { inTx = false; lock.releaseLock(); } },
+    tx: fn => {
+      const lock = LockService.getScriptLock();
+      lock.waitLock(20000);
+      inTx = true;
+      let flushed = false;
+      try {
+        const out = fn();
+        SpreadsheetApp.flush();
+        flushed = true;
+        return out;
+      } finally {
+        // Publish versions after the sheet write is visible. A cache failure must
+        // not turn a successful write into a failed response.
+        inTx = false;
+        try {
+          changed.forEach(k => {
+            try {
+              if (!flushed) { cache.remove(k); return; }
+              const rev = Utilities.getUuid();
+              if (k === 'publicRev' && stagedConfig) {
+                try { cache.put('cfg:' + rev, stagedConfig, 21600); } catch (ignored) {}
+              }
+              cache.put(k, rev, 21600);
+            }
+            catch (e) { try { cache.remove(k); } catch (ignored) {} }
+          });
+          stagedConfig = undefined;
+          changed.clear();
+        } finally { lock.releaseLock(); }
+      }
+    },
+    versions: () => {
+      try {
+        const v = cache.getAll(['rqv', 'chatv', 'visitv']);
+        // A cold cache must still receive a version, even on a quiet day.
+        if (!v.visitv) { v.visitv = Utilities.getUuid(); cache.put('visitv', v.visitv, 21600); }
+        if (!v.chatv) { v.chatv = Utilities.getUuid(); cache.put('chatv', v.chatv, 21600); }
+        return v;
+      } catch (e) { return {}; }
+    },
     rand: () => Utilities.getUuid(),
     // counters in a fixed one-hour window: "count|start time". Bumping never makes the window longer.
     tries: k => Number(String(cache.get(k) || '0').split('|')[0]) || 0,
@@ -205,20 +365,47 @@ function gdb_() {
       const left = Math.max(1, Math.round(3600 - (now - t0) / 1000));
       cache.put(k, (n + 1) + '|' + t0, left);
     },
-    dropFile: id => { try { DriveApp.getFileById(id).setTrashed(true); } catch (e) {} },
+    dropFile: (id, confirmedGone = false) => {
+      let f;
+      try { f = DriveApp.getFileById(id); }
+      catch (e) {
+        // A Drive lookup can conflate a deleted file with inaccessible content.
+        // An owner may attest permanent deletion only for the exact pending ID.
+        const message = String(e.message || e);
+        if (!/no item with the given id could be found|file not found|no such file|does not exist/i.test(message) ||
+            /403|access denied|permission denied|quota|rate limit|timed? out|service unavailable/i.test(message)) throw e;
+        if (!confirmedGone) {
+          const unavailable = Error('SIGNATURE_UNAVAILABLE');
+          unavailable.unavailableFile = id;
+          throw unavailable;
+        }
+      }
+      // Even after confirmation, always dispose of a file that is now reachable.
+      if (f && !f.isTrashed()) f.setTrashed(true);
+      try { cache.remove('sf:' + id); } catch (e) {}
+    },
     get: id => { const i = rowOf(id); return i > 1 ? JSON.parse(RQ().getRange(i, 7).getValue()) : null; },
+    // Match the dedicated JSON field in existing column G. No sheet migration required.
+    bySubmission: hash => {
+      const n = RQ().getLastRow();
+      if (n < 2) return null;
+      const hit = RQ().getRange(2, 7, n - 1, 1).createTextFinder('"submission":"' + hash + '"').matchCase(true).findNext();
+      if (!hit) return null;
+      const r = JSON.parse(hit.getValue());
+      return r.submission === hash ? r : null;
+    },
     all: () => { const n = RQ().getLastRow(); return n < 2 ? [] : RQ().getRange(2, 7, n - 1, 1).getValues().filter(v => v[0]).map(v => JSON.parse(v[0])); },
     put: r => {
+      changed.add('rqv');
       const vals = [safe(r.id), new Date(r.created), safe(r.status), safe(r.name), safe(r.mobile), safe(r.svc), JSON.stringify(r)];
       const i = rowOf(r.id);
       if (i > 1) RQ().getRange(i, 1, 1, 7).setValues([vals]); else RQ().appendRow(vals);
-      cache.put('rqv', Utilities.getUuid(), 21600);
     },
-    del: id => { const i = rowOf(id); if (i > 1) RQ().deleteRow(i); cache.put('rqv', Utilities.getUuid(), 21600); },
+    del: id => { const i = rowOf(id); if (i > 1) RQ().deleteRow(i); changed.add('rqv'); },
     // owner list summary (see listSum in Core.gs): valid only while no request changed since it was made
     sumVer: () => { let v = cache.get('rqv'); if (!v) { v = Utilities.getUuid(); cache.put('rqv', v, 21600); } return v; },
-    sumGet: () => { try { const v = cache.get('rqv'), h = v && cache.get('lsum'); if (!h) return null; const o = JSON.parse(h); return o.v === v ? o.l : null; } catch (e) { return null; } },
-    sumPut: (v, l) => { try { cache.put('lsum', JSON.stringify({ v: v, l: l }), 21600); } catch (e) { try { cache.remove('lsum'); } catch (e2) {} } },
+    sumGet: () => { try { const v = cache.get('rqv'), h = v && cache.get('lsum4'); if (!h) return null; const o = JSON.parse(h); return o.v === v ? o.l : null; } catch (e) { return null; } },
+    sumPut: (v, l) => { try { cache.put('lsum4', JSON.stringify({ v: v, l: l }), 21600); } catch (e) { try { cache.remove('lsum4'); } catch (e2) {} } },
     nextId: () => { const c = cfgRead(); const n = c.next++; cfgWrite(c); return CLIENT.idPrefix + '-' + n; },
     saveFile: (f, name, type, data) => folder(f).createFile(Utilities.newBlob(Utilities.base64Decode(data.split(',')[1]), type, name)).getId(),
     readFile: id => {
@@ -277,20 +464,47 @@ function gdb_() {
       while (j.length > 45000 && c.msgs.length > 1) { c.msgs.shift(); j = JSON.stringify(c); }   // one cell holds at most 50,000 characters
       const vals = [safe(c.id), new Date(c.last), safe(c.name), safe(c.mobile || ''), c.unreadO || 0, j];
       const i = chatRow(sh, c.id);
+      changed.add('chatv');
       if (i > 1) sh.getRange(i, 1, 1, 6).setValues([vals]); else sh.appendRow(vals);
     },
-    chatDel: id => { const sh = SS().getSheetByName('Chats'); if (!sh) return; const i = chatRow(sh, id); if (i > 1) sh.deleteRow(i); },
+    chatDel: id => { const sh = SS().getSheetByName('Chats'); if (!sh) return; const i = chatRow(sh, id); if (i > 1) { changed.add('chatv'); sh.deleteRow(i); } },
     // Visit bookings: sheet "Visits" in the same private spreadsheet (made the first time someone books)
     visitGet: id => { const sh = SS().getSheetByName('Visits'); if (!sh) return null; const i = chatRow(sh, id); return i > 1 ? JSON.parse(sh.getRange(i, 7).getValue()) : null; },
     visitAll: () => { const sh = SS().getSheetByName('Visits'); if (!sh || sh.getLastRow() < 2) return []; return sh.getRange(2, 7, sh.getLastRow() - 1, 1).getValues().filter(v => v[0]).map(v => JSON.parse(v[0])); },
+    // Availability only. Booking and cancellation always use live rows under the lock.
+    activeSlots: () => {
+      let key;
+      try {
+        const rev = cache.get('visitv');
+        if (rev) {
+          key = 'slots:' + rev;
+          const hit = cache.get(key);
+          if (hit) return JSON.parse(hit);
+        } else {
+          const fresh = Utilities.getUuid();
+          cache.put('visitv', fresh, 21600);
+          key = 'slots:' + fresh;
+        }
+      } catch (e) {}
+      const sh = SS().getSheetByName('Visits'), n = sh && sh.getLastRow();
+      const rows = n > 1 ? sh.getRange(2, 7, n - 1, 1).getValues() : [];
+      const slots = [];
+      for (const [raw] of rows) if (raw) {
+        const { status, date, time } = JSON.parse(raw);
+        if (status === 'booked') slots.push({ status, date, time });
+      }
+      if (key) try { cache.put(key, JSON.stringify(slots), 60); } catch (e) {}
+      return slots;
+    },
     visitPut: v => {
+      changed.add('visitv');
       let sh = SS().getSheetByName('Visits');
       if (!sh) { sh = SS().insertSheet('Visits'); sh.appendRow(['Visit ID', 'Date', 'Time', 'Name', 'Mobile', 'Status', 'Data (do not edit)']); sh.setFrozenRows(1); sh.getRange('B:C').setNumberFormat('@'); }
       const vals = [safe(v.id), v.date, v.time, safe(v.name), safe(v.mobile), safe(v.status), JSON.stringify(v)];
       const i = chatRow(sh, v.id);
       if (i > 1) sh.getRange(i, 1, 1, 7).setValues([vals]); else sh.appendRow(vals);
     },
-    visitDel: id => { const sh = SS().getSheetByName('Visits'); if (!sh) return; const i = chatRow(sh, id); if (i > 1) sh.deleteRow(i); },
+    visitDel: id => { const sh = SS().getSheetByName('Visits'); if (!sh) return; const i = chatRow(sh, id); if (i > 1) { changed.add('visitv'); sh.deleteRow(i); } },
     // Chat email alerts go to the shop's Google account (the account that owns this script)
     mailTo: () => Session.getEffectiveUser().getEmail(),
     // optional fileId: that Drive file (a payment screenshot) is attached to the email
@@ -313,9 +527,9 @@ function testEmail() {
 function who_() { return API_CTX_ ? 'web:' + webUser_() : Session.getActiveUser().getEmail(); }
 function sha_(s) { return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8).map(b => ((b + 256) % 256).toString(16).padStart(2, '0')).join(''); }
 
-function run_(fn, args) {
+function run_(fn, args, revision, stats) {
   // No global lock here: the core takes a short lock only where it writes (see tx in gdb_).
-  return makeCore(gdb_())[fn].apply(null, args);
+  return makeCore(gdb_(revision, stats))[fn].apply(null, args);
 }
 
 /* Phone alerts while the owner app is closed (Web Push, free, no extra account).
@@ -421,14 +635,169 @@ function pushDb_() {
 }
 
 /* Functions the website calls (google.script.run) */
-function getPublic() { return run_('getPublic', []); }
+// Only the public projection may be stored here. Never return the private config.
+function publicCatalogue_(snapshot, stats) {
+  // A build supplies a version of its embedded public-only snapshot. Old
+  // clients and clients with changed data always receive the full catalogue.
+  const response = entry => snapshot && entry.version === snapshot ? { unchanged: snapshot } : entry.data;
+  const start = Date.now(), cache = CacheService.getScriptCache();
+  const key = 'public-v2:' + Math.floor((start + 330 * 60000) / 86400000);
+  let revision;
+  try {
+    const hit = cache.getAll(['publicRev', key]);
+    if (stats && stats.phases) stats.phases.cache = Date.now()-start;
+    // Missing generation = cold or evicted. Never use a stale entry after eviction.
+    revision = hit.publicRev;
+    if (revision && hit[key]) {
+      const entry = JSON.parse(hit[key]);
+      if (entry.rev === revision) {
+        if (stats) { stats.hit = true; stats.ms = Date.now() - start; }
+        return response(entry);
+      }
+    }
+    if (!revision) {
+      revision = Utilities.getUuid();
+      cache.put('publicRev', revision, 21600);
+    }
+  } catch (e) { revision = null; }
+  const data = run_('getPublic', [], revision, stats);
+  const entry = { rev: revision, data };
+  try { entry.version = sha_(JSON.stringify(data)); } catch (e) {}
+  // A concurrent settings save rotates publicRev after flush, invalidating old results.
+  try {
+    if (revision) cache.put(key, JSON.stringify(entry), 1800);
+  } catch (e) {}
+  if (stats) { stats.hit = false; stats.ms = Date.now() - start; }
+  return response(entry);
+}
+function logWebTiming_(sample, stats, op, batch, retry) {
+  // Fixed numeric buckets only. Never log the request, URL, credentials or user input.
+  const started = Date.now();
+  if (!sample || typeof sample !== 'object') sample = {};
+  const timing = {};
+  for (const field of ['dns','connect','wait','ttfb','fcp','lcp','catalogue','worker','catalogueCount','catalogueFailures','catalogueMax','navigationCount','ttfbMax','processing','outside','pairCount']) {
+    const n = sample[field];
+    if (Number.isInteger(n) && n >= 0 && n <= 60000) timing[field] = field === 'worker' ? Number(n > 0) : /Count$|Failures$/.test(field) ? Math.min(n, 999) :
+      (field === 'processing' || field === 'outside') ? n : Math.round(n / 100) * 100;
+  }
+  if (Array.isArray(sample.paintBins) && sample.paintBins.length === 24 &&
+      sample.paintBins.every(n => Number.isInteger(n) && n >= 0 && n <= 999)) timing.paintBins = sample.paintBins;
+  if (Array.isArray(sample.slow) && sample.slow.length === 3 &&
+      sample.slow.every((n,i) => Number.isInteger(n) && n >= 0 && n <= (i ? sample.slow[i-1] : timing.catalogueCount)))
+    timing.slow = sample.slow;
+  if ('ttfb' in timing && !op && !timing.catalogueCount) {
+    console.log('public page timing ms', JSON.stringify(timing));
+  }
+  // Only server measurements contribute to server counters.
+  if (op || stats || ('ttfb' in timing && (timing.paintBins || timing.catalogueCount))) {
+    let recorded = false;
+    try { recorded = recordSpeed_('ttfb' in timing ? timing : {}, stats, started, op, batch, retry); } catch (ignored) {}
+    return recorded;
+  }
+}
+// Cache a complete snapshot rather than deltas, so a failed checkpoint cannot double count.
+function speedBuffer_(props, now) {
+  let buffer;
+  try {
+    const cached = CacheService.getScriptCache().get('speedBuffer1');
+    if (cached) buffer = JSON.parse(cached);
+  } catch (ignored) {}
+  if (!buffer || !Array.isArray(buffer.rows)) {
+    buffer = {rows: JSON.parse(props.getProperty('speedWeek1') || '[]') };
+  }
+  const today = Math.floor((now + 19800000) / 86400000);
+  buffer.rows = buffer.rows.filter(row => row.day <= today && row.day > today - 7);
+  return buffer;
+}
+function speedDays_(props, now) {
+  return speedBuffer_(props, now).rows.map(({recent, ...summary}) => summary);
+}
+function recordSpeed_(sample, stats, started, op, batch, retry) {
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(op && (op.failed || op.ms >= 2000) ? 1200 : 100)) return false;
+  try {
+    const now = Date.now(), day = Math.floor((now + 19800000) / 86400000);
+    const props = PropertiesService.getScriptProperties(), buffer = speedBuffer_(props, now);
+    const rows = buffer.rows;
+    let row = rows.find(item => item.day === day);
+    if (!row) {
+      row = { day, bins: Array(24).fill(0), calls: 0, failures: 0, total: 0, max: 0, ttfb: 0 };
+      rows.unshift(row);
+    }
+    // A lost acknowledgement may deliver the same frozen batch twice.
+    // Keep only the latest 32 one-use numbers, under the same lock and write.
+    if (batch != null && 'ttfb' in sample) {
+      const previous = rows.find(r => r.recent);
+      const recent = previous ? previous.recent : [];
+      if (recent.includes(batch)) {
+        if (!op) return true;
+        sample = {}; // Still count a genuinely new server operation.
+      } else {
+        if (previous) delete previous.recent;
+        row.recent = [batch,...recent.slice(0,31)];
+      }
+    }
+    if (sample.paintBins) sample.paintBins.forEach((n,i) => { row.bins[i] += n; });
+    if (sample.catalogueCount && Number.isFinite(sample.catalogue)) {
+      if (sample.slow) {
+        if (!row.slow) row.slow = [0,0,0];
+        sample.slow.forEach((n,i) => { row.slow[i] += n; });
+      }
+      if (batch != null) {
+        const counts = row.sources || (row.sources = [0,0,0]);
+        const index = op || retry ? 0 : sample.catalogueFailures || sample.catalogueMax >= 4000 ? 1 : 2;
+        counts[index] += sample.catalogueCount;
+      }
+      row.calls += sample.catalogueCount;
+      row.total += sample.catalogueCount * sample.catalogue;
+      row.failures += Math.min(sample.catalogueCount, sample.catalogueFailures || 0);
+      row.max = Math.max(row.max, sample.catalogueMax || sample.catalogue);
+    }
+    row.ttfb = Math.max(row.ttfb, sample.ttfbMax || sample.ttfb || 0);
+    if (stats) {
+      const s = row.server || (row.server = {count:0,hits:0,sheets:0,total:0,max:0,slow:[0,0,0],prep:0});
+      s.count++;
+      if (stats.hit) s.hits++;
+      if (stats.sheet) s.sheets++;
+      s.total += stats.ms;
+      s.max = Math.max(s.max, stats.ms);
+      [2000,4000,6000].forEach((limit,i) => { if (stats.ms >= limit) s.slow[i]++; });
+      s.prep += Date.now() - started;
+    }
+    if (op) {
+      const ops = row.ops || (row.ops = {});
+      const item = ops[op.name] || (ops[op.name] = [0,0,0,0,0]);
+      for (const [slot,limit] of [[5,2000],[6,4000]]) item[slot] = (item[slot] || 0) + Number(op.ms >= limit);
+      item[7] = (item[7] || 0) + Number(!!op.randomSample);
+      item[8] = (item[8] || 0) + (op.randomSample ? op.ms : 0);
+      item[0]++; item[1] += op.ms; item[2] = Math.max(item[2], op.ms);
+      if (op.failed) item[3]++;
+      if (op.ms >= 6000) item[4]++;
+    }
+    if (Number.isFinite(sample.processing) && Number.isFinite(sample.outside)) {
+      const pair = row.pair || (row.pair = [0,0,0]);
+      const count = sample.pairCount || 1;
+      pair[0] += count; pair[1] += sample.processing * count; pair[2] += sample.outside * count;
+    }
+    // Persist each selected sample before acknowledging it. No timer or later
+    // visitor is needed to rescue a partial batch from cache eviction.
+    const encoded = JSON.stringify(rows);
+    props.setProperty('speedWeek1', encoded);
+    try { CacheService.getScriptCache().put('speedBuffer1', '{"rows":'+encoded+'}', 21600); }
+    catch (ignored) {
+      try { CacheService.getScriptCache().remove('speedBuffer1'); } catch (unavailable) {}
+    }
+    return true;
+  } finally { lock.releaseLock(); }
+}
+function getPublic() { return publicCatalogue_(); }
 function createRequest(p) { return run_('createRequest', [p]); }
 function getRequest(id, m, k) { return run_('getRequest', [id, m, k]); }
-function getFile(id, m, k, w) { return run_('getFile', [id, m, k, w]); }
-function custResend(id, m, k, d) { return run_('custResend', [id, m, k, d]); }
-function custIssue(id, m, k, t) { return run_('custIssue', [id, m, k, t]); }
+function getFile(id, m, k, w, rev) { return run_('getFile', [id, m, k, w, rev]); }
+function custResend(id, m, k, d, rev) { return run_('custResend', [id, m, k, d, rev]); }
+function custIssue(id, m, k, t, rev) { return run_('custIssue', [id, m, k, t, rev]); }
 function custSign(id, m, k, p) { return run_('custSign', [id, m, k, p]); }
-function custPaid(id, m, k, u) { return run_('custPaid', [id, m, k, u]); }
+function custPaid(id, m, k, u, proof, rev) { return run_('custPaid', [id, m, k, u, proof, rev]); }
 function ownerStatus() { return run_('ownerStatus', []); }
 function ownerSetPin(pin) { return run_('ownerSetPin', [pin]); }
 function ownerLogin(pin) { return run_('ownerLogin', [pin]); }
@@ -436,6 +805,7 @@ function ownerLogout(t) { return run_('ownerLogout', [t]); }
 function ownerDevice(t, op) { return run_('ownerDevice', [t, op]); }
 function ownerDevLogin() { return run_('ownerDevLogin', []); }
 function ownerPing(t) { return run_('ownerPing', [t]); }
+function ownerSpeed(t) { return run_('ownerSpeed', [t]); }
 function ownerLog(t) { return run_('ownerLog', [t]); }
 function ownerList(t) { return run_('ownerList', [t]); }
 function ownerBoot(t) { return run_('ownerBoot', [t]); }
@@ -452,7 +822,7 @@ function ownerSaveUpdate(t, u) { return run_('ownerSaveUpdate', [t, u]); }
 function ownerDelUpdate(t, u) { return run_('ownerDelUpdate', [t, u]); }
 function ownerSaveShop(t, s) { return run_('ownerSaveShop', [t, s]); }
 function chatStart(p) { return run_('chatStart', [p]); }
-function chatGet(id, k) { return run_('chatGet', [id, k]); }
+function chatGet(id, k, seen) { return run_('chatGet', [id, k, seen]); }
 function chatSend(id, k, t) { return run_('chatSend', [id, k, t]); }
 function ownerChats(t, peek) { return run_('ownerChats', [t, peek]); }
 function ownerChat(t, id, peek) { return run_('ownerChat', [t, id, peek]); }
@@ -460,7 +830,9 @@ function ownerChatSend(t, id, x) { return run_('ownerChatSend', [t, id, x]); }
 function ownerSaveQuick(t, l) { return run_('ownerSaveQuick', [t, l]); }
 function ownerTestEmail(t) { return run_('ownerTestEmail', [t]); }
 function visitSlots() { return run_('visitSlots', []); }
+function visitReceipt(token) { return run_('visitReceipt', [token]); }
 function visitBook(p) { return run_('visitBook', [p]); }
+function visitHistory(keys) { return run_('visitHistory', [keys]); }
 function visitGet(id, k) { return run_('visitGet', [id, k]); }
 function visitCancel(id, k) { return run_('visitCancel', [id, k]); }
 function ownerVisits(t, peek) { return run_('ownerVisits', [t, peek]); }
@@ -468,6 +840,31 @@ function ownerVisitAct(t, id, a) { return run_('ownerVisitAct', [t, id, a]); }
 function ownerSaveDate(t, d) { return run_('ownerSaveDate', [t, d]); }
 function ownerDelDate(t, id) { return run_('ownerDelDate', [t, id]); }
 function ownerChatDel(t, id) { return run_('ownerChatDel', [t, id]); }
+// Editor-only inventory for legacy cleanup review. Never deletes or opens document contents.
+// An upload in progress can appear here. Recheck candidates against records before taking action.
+function reviewUnlinkedFiles_() {
+  const rows = gdb_().all(), requests = new Set(rows.map(r => r.id));
+  const signatures = new Set();
+  rows.forEach(r => {
+    for (const sig of [...(r.voided || []), r.sign]) if (sig && sig.img) signatures.add(sig.img);
+  });
+  const root = DriveApp.getFolderById(PropertiesService.getScriptProperties().getProperty('ROOT'));
+  const dirs = root.getFolders(), candidates = { approvals: [], folders: [] };
+  while (dirs.hasNext()) {
+    const dir = dirs.next(), name = dir.getName();
+    if (dir.isTrashed()) continue;
+    if (new RegExp('^' + CLIENT.idPrefix + '-[0-9]+$').test(name) && !requests.has(name)) candidates.folders.push(dir.getId());
+    if (name !== 'approvals') continue;
+    const files = dir.getFiles();
+    while (files.hasNext()) {
+      const file = files.next();
+      if (!file.isTrashed() && !signatures.has(file.getId())) candidates.approvals.push(file.getId());
+    }
+  }
+  console.log('Review counts', candidates.approvals.length, candidates.folders.length);
+  return candidates;
+}
+
 function purgeOld() { return run_('purgeOld', []); }
 function ownerPush(t, op, ep) { return run_('ownerPush', [t, op, ep]); }
 function pushPeek(k, since) { return run_('pushPeek', [k, since]); }

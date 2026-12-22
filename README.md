@@ -36,7 +36,12 @@ The owner can change name, phone, UPI, hours, services and fees later from the d
 | `index.html` | The real website on the shop's domain. Until `google.customerLink` is filled in, it is a preview copy of the demo |
 | `demo.html` | Browser demo, starts empty, nothing is uploaded anywhere. Owner PIN = `demoPin` |
 | `apps-script/` | The Google Apps Script backend: `Code.gs`, `Core.gs`, `Config.gs`, `Index.html` (paste these into script.google.com) |
-| `manifest.webmanifest`, `icon-*.png`, `apple-touch-icon.png`, `sw.js` | "Add to phone home screen" files. Icons are recoloured by the build (needs `pip install pillow`) |
+| `owner/index.html` | Owner page for the installed owner app and the browser |
+| `catalogue-*.json`, `src/features/<version>/` | Made by the build. The customer page loads forms, tracking, chat, booking and payment only when they are opened. Keep older ones: open tabs may still use them |
+| `src/pub-snapshot.json` | Optional copy of the live shop details and services (the `getPublic` reply). Shown at once while the live copy loads. Delete it when copying this site for another shop |
+| `fonts/` | Mukta font files (see `fonts/README.md`) |
+| `tests/` | `node --test tests/portal.test.mjs`. With Chrome and playwright-core: `node tests/browser.mjs` and `node tests/speed-browser.mjs` |
+| `manifest.webmanifest`, `icon-*.png`, `owner-icon-*.png`, `apple-touch-icon.png`, `sw.js` | "Add to phone home screen" files. Icons are recoloured by the build (needs `pip install pillow`) |
 | `CNAME` | Made from `domain` |
 | `src/` | Source code the build uses. You do not need to edit it |
 | `SETUP.md` | Owner's guide (English + Hindi): Google setup steps, security, chat, visits, reviews |
