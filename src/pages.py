@@ -103,8 +103,19 @@ def views(read, source, embedded=False):
 
 def customer(source):
     result = re.sub(r'^// @owner-begin\n.*?^// @owner-end\n', '', source, flags=re.M | re.S)
-    result = re.sub(r'const heroArt = .<svg.*?</svg>.;',
-                    """const heroArt = document.querySelector('#initial .hero .wrap > svg').outerHTML;""", result, count=1, flags=re.S)
+    # Reuse the already-painted heading, controls and illustration. Keep only
+    # the active translation in the accessibility tree after startup.
+    result = re.sub(r'const heroArt = .<svg.*?</svg>.;', """const hero = $('#initial .hero');
+const heroText = {en:$('.hero .initial-en'), hi:$('.hero .initial-hi')};""",result,count=1,flags=re.S)
+    result = re.sub(r'(function vHome\(\) \{\s*return .)<section class="hero band">.*?</section>', r'\1',result,count=1,flags=re.S)
+    assert 'heroArt' not in result
+    result = result.replace("  $('#app').innerHTML = h;", """  if (ui.view === 'home' && ui.role === 'customer') {
+    const current = heroText[ui.lang];
+    heroText[ui.lang === 'hi' ? 'en' : 'hi'].remove();
+    if (!current.parentNode) hero.firstElementChild.prepend(current);
+    $('#app').replaceChildren(hero);
+    hero.insertAdjacentHTML('afterend',h);
+  } else $('#app').innerHTML = h;""")
     # Keep customer errors, including FEE for old previews. Remove dashboard-only strings.
     result = re.sub(r'^  (?:PIN|FULL|CLEANUP|GWRONG|CODE|PINFMT|HOURS|MAIL|DATEMAX|DATE|LINK): \[.*$', '', result, flags=re.M)
     result = re.sub(r'^  (?:inbox|gear|out): \'.*$', '', result, flags=re.M)
@@ -117,22 +128,37 @@ def customer(source):
     start = result.index('  else if (window.google && google.script && google.script.run)')
     result = result[:start] + result[result.index('  } catch (e) { bad(e); }',start):]
     result = result.replace('  if (API) {\n    const controller', '  {\n    const controller')
-    # Let the visible hero paint before replacing it with the live controls.
-    # Never hold deep links or background tabs for a suspended animation frame.
-    marker = '  const OWN = location.hash'
-    assert result.count(marker) == 1
-    result = result.replace(marker, """  if (!location.hash && !document.hidden && !window.initialAction && !window.initialLanguage) {
-    await new Promise(done => {
-      const fallback = setTimeout(done, 48);
-      // A promise resolved inside the frame resumes before paint. Yield one task.
-      requestAnimationFrame(() => { clearTimeout(fallback); setTimeout(done, 0); });
-    });
-  }
-""" + marker)
-    # Preserve the old owner bookmark without loading login and dashboard code on public visits.
-    return result.replace('const DEMO =', "const ownerResume = () => location.replace('./owner/#owner');\nconst DEMO =")
+    # Yield before initializing the app. The visible heading and early tap
+    # handlers are already present. Deep links and hidden tabs start immediately.
+    result = result.replace('const DEMO =', "const ownerResume = () => location.replace('./owner/#owner');\nconst DEMO =")
+    # The load event can precede the deferred start on a cached visit.
+    hook = "window.addEventListener('load', () => navigator.serviceWorker.register"
+    assert result.count(hook) == 1
+    result = result.replace(hook, 'whenLoaded(() => navigator.serviceWorker.register')
+    return """{
+const whenLoaded = fn => document.readyState === 'complete' ? fn() : window.addEventListener('load',fn,{once:true});
+const startPortal = () => {
+""" + result + """
+};
+if (location.hash || document.hidden || window.initialAction || window.initialLanguage) startPortal();
+else {
+  let started = false;
+  const start = () => {
+    if (started) return;
+    started = true;
+    clearTimeout(fallback);
+    startPortal();
+  };
+  const fallback = setTimeout(start, 48);
+  requestAnimationFrame(() => setTimeout(start, 0));
+}
+}
+"""
 
 def customer_shell(shell):
+    # Only the owner service table needs responsive column labels.
+    shell, removed = re.subn(r"<script>new MutationObserver\(.*?\.stack td:.*?</script>", "", shell)
+    assert removed == 1
     # Preserve shared chat badges, empty states and the hidden sidebar.
     for first, stop in [('.svchead{','.logincard{'), ('/* visit booking */', '@media(prefers-color-scheme:dark)'), ('@media(min-width:900px){\n body.owner', '.badge{'),
                         ('.chead{', '#bnav button{position:relative}'), ('.chatwrap{', '@media(prefers-reduced-motion:reduce)'),
@@ -207,6 +233,15 @@ html.lite-fonts :is(body,button,input,textarea,select,.btn,svg text){font-family
   const connection = navigator.connection;
   if (connection?.saveData || ['slow-2g','2g','3g'].includes(connection?.effectiveType))
     document.documentElement.classList.add('lite-fonts');
+  // Resolve both Google origins while the rest of the document arrives.
+  if (!location.hash && !document.hidden && !document.documentElement.classList.contains('lite-fonts')) try {
+    const age = Date.now()-Number(localStorage.getItem('em-pub-at'));
+    if (!(age>=0 && age<300000)) for (const host of ['script.google.com','script.googleusercontent.com']) {
+      const hint = document.createElement('link');
+      hint.rel='dns-prefetch'; hint.href='https://'+host;
+      document.head.append(hint);
+    }
+  } catch {}
   if (location.hash === '#owner') location.replace('./owner/#owner');
 })();
 </script>"""
