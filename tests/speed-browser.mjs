@@ -143,6 +143,7 @@ try {
   assert.equal(reports[0],undefined);
   await page.waitForFunction(()=>JSON.parse(localStorage.getItem('ss-timing-v1'))?.catalogueCount);
   await firstDelivery;
+  assert.equal(await page.locator('link[rel=dns-prefetch]').count(),2);
   assert.deepEqual(deliveries[0], { dns:11, ttfb:6133, worker:0,catalogueCount:1,catalogue:890 });
   assert.equal(requests.some(p => p.startsWith('/src/') && !p.endsWith('/timing.js')),false);
   await page.waitForSelector('link[rel=preconnect]',{state:'attached'});
@@ -220,6 +221,52 @@ try {
   assert.equal(new URL(changed.url()).hash,'');
   await changed.close();
   console.log('PASS removed category resets to All and preserved logo returns home');
+  const draft = await tab();
+  await draft.addInitScript(()=>document.addEventListener('DOMContentLoaded',()=>{
+    window.originalHero=document.querySelector('.hero');
+  }));
+  await draft.goto(host);await draft.waitForFunction(()=>localStorage.getItem('em-pub-at'));
+  await draft.fill('#q','PAN');
+  await draft.fill('#tid','1001');
+  const baseline=reports.length;
+  const reappear=()=>draft.evaluate(()=>{
+    localStorage.setItem('em-pub-at',String(Date.now()-301000));
+    document.dispatchEvent(new Event('visibilitychange'));
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  catalogue.updates.unshift({en:'New bulletin',hi:'समाचार',date:'2030-01-01'});
+  await reappear();
+  await draft.waitForFunction(()=>document.querySelector('#bulletins').textContent.includes('New bulletin'));
+  assert.equal(reports.length,baseline+1);
+  assert.equal(await draft.inputValue('#q'),'PAN');
+  assert.equal(await draft.inputValue('#tid'),'1001');
+  assert.ok(await draft.evaluate(()=>window.originalHero===document.querySelector('.hero')));
+  catalogue.updates.shift();
+  await draft.fill('#q','');
+  await draft.click('#sgrid [data-arg=aadhaar]');
+  await draft.fill('#cn','Keep my draft');
+  let prompts=0,discard=false;
+  draft.on('dialog',async d=>{prompts++;if(discard)await d.accept();else await d.dismiss()});
+  await draft.click('#top .brand');
+  assert.equal(prompts,1);
+  await draft.locator('input[data-doc="1"]').last().setInputFiles({name:'test.pdf',mimeType:'application/pdf',buffer:Buffer.from('%PDF-1.4 draft')});
+  await draft.waitForSelector('.docrow.done');
+  await reappear();
+  await draft.evaluate(()=>document.querySelector('header [data-act=toTrack]').click());
+  await draft.goBack();
+  await draft.waitForFunction(()=>location.hash==='#svc=aadhaar');
+  assert.equal(prompts,3);
+  assert.equal(await draft.inputValue('#cn'),'Keep my draft');
+  assert.equal(await draft.locator('.docrow.done').count(),1);
+  assert.equal(reports.length,baseline+1);
+  discard=true;
+  await draft.click('#top .brand');await draft.waitForSelector('#sgrid');
+  assert.equal(prompts,4);
+  await draft.click('#sgrid [data-arg=aadhaar]');await draft.waitForSelector('#cn');
+  assert.equal(await draft.inputValue('#cn'),'');
+  assert.equal(await draft.locator('.docrow.done').count(),0);
+  await draft.close();
+  console.log('PASS expired resume refresh, stable hero, search and draft protection on logo, track and Back');
   const rescue = await tab();
   let attempts=0;
   await rescue.route('**/timing.js*',route=>{attempts++;return route.abort()});
@@ -307,6 +354,8 @@ try {
   console.log('PASS hidden homepage delays refresh until visible');
   const early = await tab('hi-IN');
   await early.addInitScript(()=>{
+    window.workerStarts=[];
+    Object.defineProperty(navigator,'serviceWorker',{value:{register: async path=>window.workerStarts.push(path)}});
     const frame=window.requestAnimationFrame;
     window.requestAnimationFrame=cb=>{window.requestAnimationFrame=frame;return 0};
     document.addEventListener('DOMContentLoaded',()=>{
@@ -320,6 +369,8 @@ try {
   assert.equal(await early.evaluate(()=>window.clickedEarly),true);
   assert.equal(await early.getAttribute('html','lang'),'hi');
   assert.equal(await early.evaluate(()=>JSON.parse(localStorage.getItem('mcc-emitra-ui2')).lang),'hi');
+  await early.waitForFunction(()=>window.workerStarts.length);
+  assert.deepEqual(await early.evaluate(()=>window.workerStarts),['sw.js']);
   await early.close();
   const rapid = await tab();
   await rapid.addInitScript(()=>{
@@ -367,6 +418,7 @@ try {
   assert.ok(await lite.evaluate(()=>document.documentElement.classList.contains('lite-fonts')));
   assert.deepEqual(liteFonts,[]);
   assert.equal(await lite.locator('link[rel=preconnect]').count(),0);
+  assert.equal(await lite.locator('link[rel=dns-prefetch]').count(),0);
   assert.equal(await lite.locator('link[rel=preload][as=font]').count(),0);
   console.log('PASS local system fonts in data saver mode with both languages');
   const privateTab = await tab();
@@ -411,6 +463,7 @@ try {
     await test.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
   }
   assert.equal(await test.locator('link[rel=preconnect]').count(),0);
+  assert.equal(await test.locator('link[rel=dns-prefetch]').count(),0);
   const delivery = test.waitForResponse(r=>r.request().method()==='POST' && r.request().postDataJSON().fn==='reportSpeed');
   await test.evaluate(()=>localStorage.removeItem('em-pub-at'));
   await test.reload();
@@ -554,6 +607,7 @@ try {
   await test.locator('#sgrid [data-arg="aadhaar"]').first().click();
   await test.locator('input[data-doc="1"]').last().setInputFiles(pdf('address.pdf'));
   await test.waitForSelector('.docrow.done');
+  test.once('dialog',d=>d.accept());
   await test.goBack();
   await test.goBack();
   await test.waitForSelector('[data-act="resend"]');
@@ -590,7 +644,7 @@ try {
   const start = async()=>test.locator('#sgrid [data-arg="aadhaar"]').first().click();
   const slot = test.locator('input[data-doc="1"]').last();
   await home();await start();await slot.setInputFiles(pdf('first-app.pdf'));
-  await test.waitForSelector('.docrow.done');await home();await track('1001');await test.waitForSelector('#utr');
+  await test.waitForSelector('.docrow.done');test.once('dialog',d=>d.accept());await home();await track('1001');await test.waitForSelector('#utr');
   await home();await start();
   assert.equal(await test.locator('.docrow.done').count(),0);
   await home();await track('1003');await test.waitForSelector('[data-act=resend]');
